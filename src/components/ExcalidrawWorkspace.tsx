@@ -23,6 +23,7 @@ import type { PendingNoteDraft, WorkspaceItem } from '../types/notes';
 export type NoteSaveStatus = 'idle' | 'pending' | 'saving' | 'saved' | 'error';
 
 const PEN_WIDTH_STORAGE_KEY = 'sketchfolio_pen_width';
+const ONE_FINGER_PAN_STORAGE_KEY = 'sketchfolio_pen_one_finger_pan';
 const DEFAULT_PEN_WIDTH = 0.4;
 const PEN_WIDTH_PRESETS = [
   { label: '0.25', title: 'Ultra fine nib (~1.1px)', value: 0.25 },
@@ -85,8 +86,32 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     return DEFAULT_PEN_WIDTH;
   });
 
+  const [oneFingerPanEnabled, setOneFingerPanEnabled] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem(ONE_FINGER_PAN_STORAGE_KEY);
+      if (saved === 'false') return false;
+    }
+    return true;
+  });
+
   const penWidthRef = useRef(penWidth);
   penWidthRef.current = penWidth;
+
+  const oneFingerPanRef = useRef(oneFingerPanEnabled);
+  oneFingerPanRef.current = oneFingerPanEnabled;
+
+  const canvasWrapperRef = useRef<HTMLDivElement | null>(null);
+  const activePenPointersRef = useRef<Set<number>>(new Set());
+  const activeTouchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const lastPenUpAtRef = useRef(0);
+  const panStateRef = useRef<{
+    pointerId: number;
+    lastX: number;
+    lastY: number;
+    hasMoved: boolean;
+  } | null>(null);
+  const pendingPanDeltaRef = useRef({ dx: 0, dy: 0 });
+  const panRafRef = useRef<number | null>(null);
 
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
@@ -104,6 +129,165 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   useEffect(() => {
     window.localStorage.setItem(PEN_WIDTH_STORAGE_KEY, String(penWidth));
   }, [penWidth]);
+
+  useEffect(() => {
+    window.localStorage.setItem(ONE_FINGER_PAN_STORAGE_KEY, String(oneFingerPanEnabled));
+  }, [oneFingerPanEnabled]);
+
+  useEffect(() => {
+    const wrapper = canvasWrapperRef.current;
+    if (!wrapper) return;
+
+    const resetPanGesture = () => {
+      panStateRef.current = null;
+      pendingPanDeltaRef.current = { dx: 0, dy: 0 };
+      if (panRafRef.current !== null) {
+        window.cancelAnimationFrame(panRafRef.current);
+        panRafRef.current = null;
+      }
+    };
+
+    const flushPanFrame = () => {
+      panRafRef.current = null;
+      const { dx, dy } = pendingPanDeltaRef.current;
+      pendingPanDeltaRef.current = { dx: 0, dy: 0 };
+      if (dx === 0 && dy === 0) return;
+
+      const api = excalidrawAPIRef.current;
+      if (!api) return;
+      const appState = api.getAppState();
+      if (
+        !appState.penMode ||
+        appState.viewModeEnabled ||
+        appState.editingTextElement ||
+        ['selection', 'text', 'image', 'hand'].includes(appState.activeTool.type)
+      ) {
+        return;
+      }
+
+      const zoom = appState.zoom?.value || 1;
+      api.updateScene({
+        appState: {
+          scrollX: appState.scrollX + dx / zoom,
+          scrollY: appState.scrollY + dy / zoom,
+        },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+    };
+
+    const handleWrapperPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'pen') {
+        activePenPointersRef.current.add(e.pointerId);
+        resetPanGesture();
+        return;
+      }
+
+      if (e.pointerType !== 'touch') return;
+      if (!(e.target instanceof HTMLCanvasElement)) return;
+
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (activeTouchPointersRef.current.size >= 2) {
+        // Yield to Excalidraw native two-finger pinch-zoom and two-finger pan
+        resetPanGesture();
+        return;
+      }
+
+      if (!oneFingerPanRef.current) return;
+      if (activePenPointersRef.current.size > 0) return;
+      if (Date.now() - lastPenUpAtRef.current <= 120) return;
+
+      const api = excalidrawAPIRef.current;
+      if (!api) return;
+      const appState = api.getAppState();
+      if (
+        !appState.penMode ||
+        appState.viewModeEnabled ||
+        appState.editingTextElement ||
+        ['selection', 'text', 'image', 'hand'].includes(appState.activeTool.type)
+      ) {
+        return;
+      }
+
+      panStateRef.current = {
+        pointerId: e.pointerId,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        hasMoved: false,
+      };
+    };
+
+    const handleWindowPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      if (!activeTouchPointersRef.current.has(e.pointerId)) return;
+
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (
+        activeTouchPointersRef.current.size !== 1 ||
+        activePenPointersRef.current.size > 0 ||
+        !oneFingerPanRef.current
+      ) {
+        resetPanGesture();
+        return;
+      }
+
+      const pan = panStateRef.current;
+      if (!pan || pan.pointerId !== e.pointerId) return;
+
+      const dx = e.clientX - pan.lastX;
+      const dy = e.clientY - pan.lastY;
+
+      if (!pan.hasMoved) {
+        if (Math.hypot(dx, dy) < 4) return;
+        pan.hasMoved = true;
+      }
+
+      pan.lastX = e.clientX;
+      pan.lastY = e.clientY;
+      pendingPanDeltaRef.current.dx += dx;
+      pendingPanDeltaRef.current.dy += dy;
+
+      if (panRafRef.current === null) {
+        panRafRef.current = window.requestAnimationFrame(flushPanFrame);
+      }
+    };
+
+    const handleWindowPointerEnd = (e: PointerEvent) => {
+      if (e.pointerType === 'pen') {
+        activePenPointersRef.current.delete(e.pointerId);
+        lastPenUpAtRef.current = Date.now();
+        return;
+      }
+
+      if (e.pointerType !== 'touch') return;
+      activeTouchPointersRef.current.delete(e.pointerId);
+      if (panStateRef.current?.pointerId === e.pointerId) {
+        resetPanGesture();
+      }
+    };
+
+    const handleWindowBlur = () => {
+      activePenPointersRef.current.clear();
+      activeTouchPointersRef.current.clear();
+      resetPanGesture();
+    };
+
+    wrapper.addEventListener('pointerdown', handleWrapperPointerDown, { capture: true });
+    window.addEventListener('pointermove', handleWindowPointerMove, { capture: true });
+    window.addEventListener('pointerup', handleWindowPointerEnd, { capture: true });
+    window.addEventListener('pointercancel', handleWindowPointerEnd, { capture: true });
+    window.addEventListener('blur', handleWindowBlur);
+
+    return () => {
+      wrapper.removeEventListener('pointerdown', handleWrapperPointerDown, { capture: true });
+      window.removeEventListener('pointermove', handleWindowPointerMove, { capture: true });
+      window.removeEventListener('pointerup', handleWindowPointerEnd, { capture: true });
+      window.removeEventListener('pointercancel', handleWindowPointerEnd, { capture: true });
+      window.removeEventListener('blur', handleWindowBlur);
+      resetPanGesture();
+    };
+  }, [note.id, discardVersion]);
 
   useEffect(() => {
     return () => {
@@ -534,6 +718,35 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                   </div>
                 </div>
 
+                <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+                  <div>
+                    <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                      One-finger pan
+                    </div>
+                    <div className="text-[10px] leading-snug text-slate-400">
+                      Drag canvas with 1 finger while pen mode is active
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={oneFingerPanEnabled}
+                    aria-label="Toggle one-finger pan in pen mode"
+                    onClick={() => setOneFingerPanEnabled((prev) => !prev)}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      oneFingerPanEnabled
+                        ? 'bg-indigo-600'
+                        : 'bg-slate-200 dark:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                        oneFingerPanEnabled ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={handleActivatePenTool}
@@ -616,7 +829,10 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         </div>
       </div>
 
-      <div className="excalidraw-wrapper relative isolate z-0 min-h-0 min-w-0 flex-1 overflow-hidden">
+      <div
+        ref={canvasWrapperRef}
+        className="excalidraw-wrapper relative isolate z-0 min-h-0 min-w-0 flex-1 overflow-hidden"
+      >
         <Excalidraw
           key={`${note.id}-${discardVersion}`}
           excalidrawAPI={handleExcalidrawAPI}
