@@ -48,6 +48,8 @@ import {
   MoveItemModal,
   RenameItemModal,
 } from './components/Modals';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 type ModalState =
   | { type: 'none' }
@@ -740,6 +742,8 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton />
+
           <button
             type="button"
             onClick={() => {
@@ -996,6 +1000,8 @@ export default function App() {
           onConfirm={handleConfirmImport}
         />
       )}
+
+      <OfflineIndicator />
     </div>
   );
 }

@@ -29,24 +29,26 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
       - name: Compute GitHub Pages base path
         id: pages-base
         run: |
-          REPO_NAME="${{ github.event.repository.name }}"
-          OWNER="${{ github.repository_owner }}"
-          if [ "$REPO_NAME" = "${OWNER}.github.io" ]; then
+          PAGES_BASE="${{ steps.pages.outputs.base_path }}"
+          if [ -n "$PAGES_BASE" ]; then
+            echo "base=${PAGES_BASE%/}/" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.repository.name }}" = "${{ github.repository_owner }}.github.io" ]; then
             echo "base=/" >> "$GITHUB_OUTPUT"
           else
-            echo "base=/${REPO_NAME}/" >> "$GITHUB_OUTPUT"
+            echo "base=/${{ github.event.repository.name }}/" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build static bundle
         env:
           VITE_BASE_PATH: ${{ steps.pages-base.outputs.base }}
         run: npm run build
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

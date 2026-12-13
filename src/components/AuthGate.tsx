@@ -1,6 +1,8 @@
 import React from 'react';
 import { BookOpen, HardDrive, PenTool } from 'lucide-react';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { PWAInstallButton } from './PWAInstallButton';
+import { OfflineIndicator } from './OfflineIndicator';
 
 interface AuthGateProps {
   existingEmail: string | null;
@@ -21,8 +23,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 dark:text-slate-100">
           SketchFolio
         </span>
-        <div className="text-xs text-slate-500 whitespace-nowrap shrink-0 dark:text-slate-400">
-          Excalidraw · Google Drive Storage
+        <div className="flex items-center gap-3 shrink-0">
+          <div className="hidden text-xs text-slate-500 whitespace-nowrap sm:block dark:text-slate-400">
+            Excalidraw · Google Drive Storage
+          </div>
+          <PWAInstallButton />
         </div>
       </header>
 
@@ -94,6 +99,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </div>
         </div>
       </main>
+      <OfflineIndicator />
     </div>
   );
 };
