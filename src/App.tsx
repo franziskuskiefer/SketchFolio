@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { User } from 'firebase/auth';
 import {
   ChevronRight,
   LogOut,
@@ -10,12 +9,12 @@ import {
   Sun,
 } from 'lucide-react';
 import {
+  type GoogleUser,
   getAccessToken,
   googleSignIn,
-  initAuth,
   invalidateAccessToken,
   logout,
-} from './services/firebaseAuth';
+} from './services/googleAuth';
 import {
   DriveAuthError,
   createDriveNotebook,
@@ -71,7 +70,7 @@ type ModalState =
     };
 
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<GoogleUser | null>(null);
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -169,21 +168,6 @@ export default function App() {
     [handleDriveFailure]
   );
 
-  useEffect(() => {
-    const unsubscribe = initAuth(
-      (authedUser, token) => {
-        setUser(authedUser);
-        setNeedsAuth(false);
-        setAuthError(null);
-        void loadWorkspace(token);
-      },
-      (existingUser) => {
-        setUser(existingUser);
-        setNeedsAuth(true);
-      }
-    );
-    return unsubscribe;
-  }, [loadWorkspace]);
 
   const handleLogin = async () => {
     setIsSigningIn(true);
@@ -768,11 +752,13 @@ export default function App() {
             {theme === 'light' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
           </button>
 
-          {user && (
+          {!needsAuth && (
             <div className="flex items-center gap-2 border-l border-slate-200 pl-2.5 dark:border-slate-800">
-              <span className="hidden max-w-[160px] truncate text-xs text-slate-600 lg:inline dark:text-slate-300">
-                {user.email}
-              </span>
+              {(user?.email || user?.displayName) && (
+                <span className="hidden max-w-[160px] truncate text-xs text-slate-600 lg:inline dark:text-slate-300">
+                  {user.email ?? user.displayName}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => void handleLogout()}

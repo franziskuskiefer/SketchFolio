@@ -2,6 +2,8 @@
 
 Visual note-taking workspace powered by Excalidraw with notebooks, locked paper/diagram templates, pen width tuning, pinch-to-zoom in Pen Mode, autosave, Google Drive storage, and installable PWA support.
 
+Authentication uses **Google Identity Services** directly in the browser (no Firebase or backend server required).
+
 ## Local Development
 
 ```bash
@@ -32,27 +34,21 @@ git push -u origin main
 
 *(If you ever deploy to a repository with a different name or copy `dist/` manually into a `/SketchFolio` folder, build with `VITE_BASE_PATH=/SketchFolio/ npm run build`.)*
 
-### 3. Configure Firebase & Google Cloud Authentication (Project `gen-lang-client-0966030261`)
+### 3. Configure Google Cloud OAuth (Project `gen-lang-client-0966030261`)
 
-1. **Firebase Authorized Domains (Required):**
-   - Open [Firebase Console](https://console.firebase.google.com/) → select project **`gen-lang-client-0966030261`**.
-   - Go to **Authentication → Settings → Authorized domains**.
-   - Click **Add domain** and add **`www.franziskuskiefer.de`** (and `franziskuskiefer.de` if you also serve or redirect from the apex domain).
+1. **Add your site to Authorized JavaScript origins (Required):**
+   - Open [Google Cloud Console](https://console.cloud.google.com/) (`gen-lang-client-0966030261`) → **APIs & Services → Credentials**.
+   - Click the OAuth 2.0 Web Client (`259490906564-u7sbgs8mm8rbie5e4vjen1gtoo2dj0b0.apps.googleusercontent.com`).
+   - Under **Authorized JavaScript origins**, add:
+     - `https://www.franziskuskiefer.de`
+     - *(Optional for local dev: `http://localhost:3000`)*
+   - *(Note: If you ever create your own OAuth Client ID, set `VITE_GOOGLE_CLIENT_ID` in a `.env` or GitHub Actions variable to override the default.)*
 
-2. **Google OAuth Consent Screen / Test Users (Check):**
-   - Open [Google Cloud Console](https://console.cloud.google.com/) (`gen-lang-client-0966030261`) → **Google Auth Platform → Audience** (or **APIs & Services → OAuth consent screen**).
-   - If the publishing status is **Testing**, confirm **`FranziskusKiefer@gmail.com`** (and any other Google account you want to sign in with) is listed under **Test users**.
-
-3. **Google Cloud OAuth Web Client (Check):**
-   - Go to **APIs & Services → Credentials** and inspect the OAuth 2.0 Web Client (`259490906564-u7sbgs8mm8rbie5e4vjen1gtoo2dj0b0.apps.googleusercontent.com`).
-   - Keep `https://gen-lang-client-0966030261.firebaseapp.com/__/auth/handler` in **Authorized redirect URIs**.
-   - Optionally add `https://www.franziskuskiefer.de` to **Authorized JavaScript origins**.
-
-4. **Restrict the Public Firebase Web API Key (Recommended for Public Repos):**
-   - `firebase-applet-config.json` contains your public Firebase browser config (`apiKey`, `authDomain`, `projectId`), which is required client-side by the Firebase SDK and does **not** grant access to user Drive files or act as a client secret.
-   - In **Google Cloud Console → APIs & Services → Credentials**, click the browser API key (`AIzaSyAw...`) and configure:
-     - **Application restrictions → Websites (HTTP referrers):** allow `https://www.franziskuskiefer.de/*` and `https://gen-lang-client-0966030261.firebaseapp.com/*` (plus your AI Studio preview URL if you still test there).
-     - **API restrictions:** restrict to **Identity Toolkit API** and **Token Service API** (so it cannot be used for Gemini / Generative Language APIs).
+2. **Allow anyone to sign in without listing Test Users:**
+   - Open **Google Cloud Console** → **Google Auth Platform → Audience** (or **APIs & Services → OAuth consent screen**).
+   - Click **Publish app** so **Publishing status** changes from **Testing** to **In production**.
+   - Because SketchFolio only requests the non-sensitive `drive.file` scope (accessing only files and notebooks created by the app itself), any Google user can sign in without being added to a Test Users list.
+   - *(Note: If the app hasn't gone through Google's optional brand verification, new users may see Google's one-time "Google hasn't verified this app" prompt and can click **Advanced → Go to SketchFolio** to proceed.)*
 
 ### 4. Installing as a PWA
 
