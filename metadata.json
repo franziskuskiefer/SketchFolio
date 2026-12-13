@@ -1,0 +1,6 @@
+{
+  "name": "SketchFolio",
+  "description": "Visual note-taking workspace powered by Excalidraw with folders, notebooks, and Google Drive storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

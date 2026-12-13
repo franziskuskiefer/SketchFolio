@@ -1,0 +1,1001 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  ChevronRight,
+  LogOut,
+  Moon,
+  PanelLeft,
+  PanelLeftClose,
+  RefreshCw,
+  Sun,
+} from 'lucide-react';
+import {
+  getAccessToken,
+  googleSignIn,
+  initAuth,
+  invalidateAccessToken,
+  logout,
+} from './services/firebaseAuth';
+import {
+  DriveAuthError,
+  createDriveNotebook,
+  createDriveNote,
+  ensureRootFolder,
+  getDriveNoteContent,
+  listWorkspaceItems,
+  moveDriveItem,
+  renameDriveItem,
+  trashDriveItem,
+  updateDriveNoteContent,
+} from './services/googleDrive';
+import type {
+  ItemKind,
+  NoteTemplateId,
+  PendingNoteDraft,
+  WorkspaceItem,
+} from './types/notes';
+import { createNoteJsonFromTemplate } from './utils/noteTemplates';
+import { AuthGate } from './components/AuthGate';
+import { SidebarTree } from './components/SidebarTree';
+import {
+  ExcalidrawWorkspace,
+  type NoteSaveStatus,
+} from './components/ExcalidrawWorkspace';
+import { ContainerOverview } from './components/ContainerOverview';
+import {
+  ConfirmActionModal,
+  CreateItemModal,
+  MoveItemModal,
+  RenameItemModal,
+} from './components/Modals';
+
+type ModalState =
+  | { type: 'none' }
+  | { type: 'create'; kind: ItemKind; parentId: string }
+  | { type: 'rename'; item: WorkspaceItem }
+  | { type: 'move'; item: WorkspaceItem }
+  | { type: 'confirmDelete'; item: WorkspaceItem; descendantCount: number }
+  | { type: 'confirmDiscard'; note: WorkspaceItem }
+  | {
+      type: 'confirmDuplicate';
+      note: WorkspaceItem;
+    }
+  | {
+      type: 'confirmImport';
+      fileName: string;
+      contentJson: string;
+      elementsCount: number;
+      parentId: string;
+    };
+
+export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [needsAuth, setNeedsAuth] = useState<boolean>(true);
+  const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem('sketchfolio_theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+    }
+    return 'light';
+  });
+
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [rootFolderId, setRootFolderId] = useState<string>('');
+  const [items, setItems] = useState<Record<string, WorkspaceItem>>({});
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+
+  const [selectedContainerId, setSelectedContainerId] = useState<string>('');
+  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [noteContents, setNoteContents] = useState<Record<string, string>>({});
+  const [isLoadingNote, setIsLoadingNote] = useState(false);
+
+  const [drafts, setDrafts] = useState<Record<string, PendingNoteDraft>>({});
+  const [discardVersion, setDiscardVersion] = useState(0);
+  const [autosaveEnabled, setAutosaveEnabled] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem('sketchfolio_autosave');
+      if (saved === 'false') return false;
+    }
+    return true;
+  });
+  const [saveStatusByNote, setSaveStatusByNote] = useState<Record<string, NoteSaveStatus>>({});
+  const [saveErrorByNote, setSaveErrorByNote] = useState<Record<string, string | null>>({});
+  const [modal, setModal] = useState<ModalState>({ type: 'none' });
+  const [isMutating, setIsMutating] = useState(false);
+
+  const latestDraftsRef = useRef<Record<string, PendingNoteDraft>>({});
+  const autosaveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const inFlightSaveRef = useRef<Set<string>>(new Set());
+  const autosaveEnabledRef = useRef(autosaveEnabled);
+  autosaveEnabledRef.current = autosaveEnabled;
+
+  useEffect(() => {
+    window.localStorage.setItem('sketchfolio_autosave', String(autosaveEnabled));
+  }, [autosaveEnabled]);
+
+  useEffect(() => {
+    const timers = autosaveTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    window.localStorage.setItem('sketchfolio_theme', theme);
+  }, [theme]);
+
+  const handleDriveFailure = useCallback((err: unknown) => {
+    if (err instanceof DriveAuthError) {
+      invalidateAccessToken();
+      setNeedsAuth(true);
+      setAuthError(err.message);
+      return;
+    }
+    const msg = err instanceof Error ? err.message : 'Google Drive operation failed.';
+    setWorkspaceError(msg);
+  }, []);
+
+  const loadWorkspace = useCallback(
+    async (token: string) => {
+      setIsSyncing(true);
+      setWorkspaceError(null);
+      try {
+        const rootId = await ensureRootFolder(token);
+        setRootFolderId(rootId);
+        setSelectedContainerId((prev) => (prev ? prev : rootId));
+        const loadedItems = await listWorkspaceItems(token, rootId);
+        setItems(loadedItems);
+      } catch (err) {
+        handleDriveFailure(err);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [handleDriveFailure]
+  );
+
+  useEffect(() => {
+    const unsubscribe = initAuth(
+      (authedUser, token) => {
+        setUser(authedUser);
+        setNeedsAuth(false);
+        setAuthError(null);
+        void loadWorkspace(token);
+      },
+      (existingUser) => {
+        setUser(existingUser);
+        setNeedsAuth(true);
+      }
+    );
+    return unsubscribe;
+  }, [loadWorkspace]);
+
+  const handleLogin = async () => {
+    setIsSigningIn(true);
+    setAuthError(null);
+    try {
+      const result = await googleSignIn();
+      setUser(result.user);
+      setNeedsAuth(false);
+      await loadWorkspace(result.accessToken);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
+      setAuthError(msg);
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const clearNoteAutosaveTimer = useCallback((noteId: string) => {
+    const existing = autosaveTimersRef.current.get(noteId);
+    if (existing) {
+      clearTimeout(existing);
+      autosaveTimersRef.current.delete(noteId);
+    }
+  }, []);
+
+  const performSaveNote = useCallback(
+    async (noteId: string, draftToSave: PendingNoteDraft) => {
+      if (inFlightSaveRef.current.has(noteId)) {
+        return;
+      }
+      const token = getAccessToken();
+      if (!token) {
+        setNeedsAuth(true);
+        setAuthError('Please sign in with Google to save your note to Google Drive.');
+        setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
+        setSaveErrorByNote((prev) => ({
+          ...prev,
+          [noteId]: 'Google session expired. Sign in again to sync.',
+        }));
+        return;
+      }
+
+      inFlightSaveRef.current.add(noteId);
+      setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'saving' }));
+      setSaveErrorByNote((prev) => ({ ...prev, [noteId]: null }));
+
+      try {
+        const { modifiedTime } = await updateDriveNoteContent(
+          token,
+          noteId,
+          draftToSave.serializedJson,
+          draftToSave.elementsCount
+        );
+
+        setNoteContents((prev) => ({
+          ...prev,
+          [noteId]: draftToSave.serializedJson,
+        }));
+        setItems((prev) => {
+          const current = prev[noteId];
+          if (!current) return prev;
+          return {
+            ...prev,
+            [noteId]: {
+              ...current,
+              modifiedTime,
+              elementsCount: draftToSave.elementsCount,
+            },
+          };
+        });
+
+        const newestDraft = latestDraftsRef.current[noteId];
+        if (!newestDraft || newestDraft.sceneVersion === draftToSave.sceneVersion) {
+          delete latestDraftsRef.current[noteId];
+          setDrafts((prev) => {
+            if (!prev[noteId]) return prev;
+            const next = { ...prev };
+            delete next[noteId];
+            return next;
+          });
+          setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'saved' }));
+        } else if (autosaveEnabledRef.current) {
+          // User continued drawing while upload was in flight; schedule immediate follow-up save
+          clearNoteAutosaveTimer(noteId);
+          const timer = setTimeout(() => {
+            autosaveTimersRef.current.delete(noteId);
+            const latest = latestDraftsRef.current[noteId];
+            if (latest) {
+              void performSaveNote(noteId, latest);
+            }
+          }, 400);
+          autosaveTimersRef.current.set(noteId, timer);
+          setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'pending' }));
+        } else {
+          setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'pending' }));
+        }
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Failed to save note to Google Drive.';
+        setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
+        setSaveErrorByNote((prev) => ({ ...prev, [noteId]: message }));
+        handleDriveFailure(err);
+      } finally {
+        inFlightSaveRef.current.delete(noteId);
+      }
+    },
+    [clearNoteAutosaveTimer, handleDriveFailure]
+  );
+
+  const flushPendingNote = useCallback(
+    (noteId: string | null) => {
+      if (!noteId || !autosaveEnabledRef.current) return;
+      clearNoteAutosaveTimer(noteId);
+      const pending = latestDraftsRef.current[noteId];
+      if (pending) {
+        void performSaveNote(noteId, pending);
+      }
+    },
+    [clearNoteAutosaveTimer, performSaveNote]
+  );
+
+  const handleDraftChange = useCallback(
+    (nextDraft: PendingNoteDraft) => {
+      latestDraftsRef.current[nextDraft.noteId] = nextDraft;
+      setDrafts((prev) => ({ ...prev, [nextDraft.noteId]: nextDraft }));
+      setSaveErrorByNote((prev) => ({ ...prev, [nextDraft.noteId]: null }));
+
+      clearNoteAutosaveTimer(nextDraft.noteId);
+
+      if (!autosaveEnabledRef.current) {
+        setSaveStatusByNote((prev) => ({ ...prev, [nextDraft.noteId]: 'pending' }));
+        return;
+      }
+
+      setSaveStatusByNote((prev) => ({ ...prev, [nextDraft.noteId]: 'pending' }));
+      const timer = setTimeout(() => {
+        autosaveTimersRef.current.delete(nextDraft.noteId);
+        const latest = latestDraftsRef.current[nextDraft.noteId];
+        if (latest) {
+          void performSaveNote(nextDraft.noteId, latest);
+        }
+      }, 1200);
+      autosaveTimersRef.current.set(nextDraft.noteId, timer);
+    },
+    [clearNoteAutosaveTimer, performSaveNote]
+  );
+
+  const handleSaveNoteNow = useCallback(
+    (noteId: string, serializedJson: string, elementsCount: number) => {
+      clearNoteAutosaveTimer(noteId);
+      const currentDraft = latestDraftsRef.current[noteId];
+      const draftToSave: PendingNoteDraft = {
+        noteId,
+        serializedJson,
+        elementsCount,
+        sceneVersion: currentDraft?.sceneVersion ?? Date.now(),
+      };
+      latestDraftsRef.current[noteId] = draftToSave;
+      setDrafts((prev) => ({ ...prev, [noteId]: draftToSave }));
+      void performSaveNote(noteId, draftToSave);
+    },
+    [clearNoteAutosaveTimer, performSaveNote]
+  );
+
+  const handleLogout = async () => {
+    for (const timer of autosaveTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    autosaveTimersRef.current.clear();
+    latestDraftsRef.current = {};
+    await logout();
+    setUser(null);
+    setNeedsAuth(true);
+    setItems({});
+    setRootFolderId('');
+    setActiveNoteId(null);
+    setSelectedContainerId('');
+    setNoteContents({});
+    setDrafts({});
+    setSaveStatusByNote({});
+    setSaveErrorByNote({});
+  };
+
+  const requireToken = (): string | null => {
+    const token = getAccessToken();
+    if (!token) {
+      setNeedsAuth(true);
+      setAuthError('Please sign in with Google to access Google Drive.');
+      return null;
+    }
+    return token;
+  };
+
+  const handleSelectNote = async (noteId: string) => {
+    if (activeNoteId && activeNoteId !== noteId) {
+      flushPendingNote(activeNoteId);
+    }
+    setActiveNoteId(noteId);
+    const noteItem = items[noteId];
+    if (noteItem) {
+      setSelectedContainerId(noteItem.parentId);
+    }
+
+    if (noteContents[noteId] !== undefined) {
+      return;
+    }
+
+    const token = requireToken();
+    if (!token) return;
+
+    setIsLoadingNote(true);
+    setWorkspaceError(null);
+    try {
+      const content = await getDriveNoteContent(token, noteId);
+      setNoteContents((prev) => ({ ...prev, [noteId]: content }));
+    } catch (err) {
+      handleDriveFailure(err);
+    } finally {
+      setIsLoadingNote(false);
+    }
+  };
+
+  const handleSelectContainer = (containerId: string) => {
+    if (activeNoteId) {
+      flushPendingNote(activeNoteId);
+    }
+    setActiveNoteId(null);
+    setSelectedContainerId(containerId);
+  };
+
+  const collectSubtreeIds = (itemId: string): Set<string> => {
+    const ids = new Set<string>([itemId]);
+    const walk = (id: string) => {
+      const node = items[id];
+      if (!node) return;
+      for (const childId of node.childrenIds) {
+        if (!ids.has(childId)) {
+          ids.add(childId);
+          walk(childId);
+        }
+      }
+    };
+    walk(itemId);
+    return ids;
+  };
+
+  const countAllDescendants = (itemId: string): number => {
+    return Math.max(0, collectSubtreeIds(itemId).size - 1);
+  };
+
+  const handleCreateItem = async (payload: {
+    kind: ItemKind;
+    name: string;
+    parentId: string;
+    color?: string;
+    templateId?: NoteTemplateId;
+  }) => {
+    const token = requireToken();
+    if (!token) return;
+
+    setIsMutating(true);
+    setWorkspaceError(null);
+    try {
+      let created: WorkspaceItem;
+      if (payload.kind === 'note') {
+        const { json, elementsCount } = createNoteJsonFromTemplate(
+          payload.templateId ?? 'blank',
+          payload.name
+        );
+        created = await createDriveNote(
+          token,
+          payload.name,
+          payload.parentId,
+          json,
+          elementsCount
+        );
+        setNoteContents((prev) => ({ ...prev, [created.id]: json }));
+        setActiveNoteId(created.id);
+      } else {
+        created = await createDriveNotebook(
+          token,
+          payload.name,
+          payload.parentId,
+          payload.color
+        );
+        setSelectedContainerId(created.id);
+        setActiveNoteId(null);
+      }
+
+      const refreshed = await listWorkspaceItems(token, rootFolderId);
+      setItems(refreshed);
+      setModal({ type: 'none' });
+    } catch (err) {
+      handleDriveFailure(err);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleConfirmRename = async (
+    item: WorkspaceItem,
+    newName: string,
+    newColor?: string
+  ) => {
+    const token = requireToken();
+    if (!token) return;
+
+    setIsMutating(true);
+    setWorkspaceError(null);
+    try {
+      await renameDriveItem(token, item, newName, newColor);
+      const refreshed = await listWorkspaceItems(token, rootFolderId);
+      setItems(refreshed);
+      setModal({ type: 'none' });
+    } catch (err) {
+      handleDriveFailure(err);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleConfirmMove = async (item: WorkspaceItem, newParentId: string) => {
+    const token = requireToken();
+    if (!token) return;
+
+    setIsMutating(true);
+    setWorkspaceError(null);
+    try {
+      await moveDriveItem(token, item.id, item.parentId, newParentId);
+      const refreshed = await listWorkspaceItems(token, rootFolderId);
+      setItems(refreshed);
+      setModal({ type: 'none' });
+    } catch (err) {
+      handleDriveFailure(err);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (modal.type !== 'confirmDelete') return;
+    const token = requireToken();
+    if (!token) return;
+
+    const target = modal.item;
+    const affectedIds = collectSubtreeIds(target.id);
+    for (const id of affectedIds) {
+      clearNoteAutosaveTimer(id);
+      delete latestDraftsRef.current[id];
+    }
+
+    setIsMutating(true);
+    setWorkspaceError(null);
+    try {
+      await trashDriveItem(token, target.id);
+      if (activeNoteId && affectedIds.has(activeNoteId)) {
+        setActiveNoteId(null);
+      }
+      if (selectedContainerId && affectedIds.has(selectedContainerId)) {
+        setSelectedContainerId(target.parentId || rootFolderId);
+      }
+      setDrafts((prev) => {
+        const next = { ...prev };
+        for (const id of affectedIds) {
+          delete next[id];
+        }
+        return next;
+      });
+      const refreshed = await listWorkspaceItems(token, rootFolderId);
+      setItems(refreshed);
+      setModal({ type: 'none' });
+    } catch (err) {
+      handleDriveFailure(err);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleConfirmDuplicate = async () => {
+    if (modal.type !== 'confirmDuplicate') return;
+    const token = requireToken();
+    if (!token) return;
+
+    const sourceNote = modal.note;
+    setIsMutating(true);
+    setWorkspaceError(null);
+    try {
+      const json =
+        drafts[sourceNote.id]?.serializedJson ??
+        noteContents[sourceNote.id] ??
+        (await getDriveNoteContent(token, sourceNote.id));
+      let elementsCount = sourceNote.elementsCount ?? 0;
+      try {
+        const parsed = JSON.parse(json);
+        if (Array.isArray(parsed.elements)) {
+          elementsCount = parsed.elements.filter((el: { isDeleted?: boolean }) => !el.isDeleted).length;
+        }
+      } catch {
+        // Fallback to existing count
+      }
+
+      const created = await createDriveNote(
+        token,
+        `${sourceNote.displayName} (Copy)`,
+        sourceNote.parentId,
+        json,
+        elementsCount
+      );
+      setNoteContents((prev) => ({ ...prev, [created.id]: json }));
+      const refreshed = await listWorkspaceItems(token, rootFolderId);
+      setItems(refreshed);
+      setActiveNoteId(created.id);
+      setModal({ type: 'none' });
+    } catch (err) {
+      handleDriveFailure(err);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleImportFiles = async (files: FileList, parentId: string) => {
+    const file = files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const elementsCount = Array.isArray(parsed.elements)
+        ? parsed.elements.filter((el: { isDeleted?: boolean }) => !el.isDeleted).length
+        : 0;
+      const cleanName = file.name.replace(/\.excalidraw(\.json)?$/i, '') || 'Imported Note';
+      setModal({
+        type: 'confirmImport',
+        fileName: cleanName,
+        contentJson: text,
+        elementsCount,
+        parentId: parentId || rootFolderId,
+      });
+    } catch {
+      setWorkspaceError('Could not parse the selected file as a valid Excalidraw JSON note.');
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (modal.type !== 'confirmImport') return;
+    const token = requireToken();
+    if (!token) return;
+
+    setIsMutating(true);
+    setWorkspaceError(null);
+    try {
+      const created = await createDriveNote(
+        token,
+        modal.fileName,
+        modal.parentId,
+        modal.contentJson,
+        modal.elementsCount
+      );
+      setNoteContents((prev) => ({ ...prev, [created.id]: modal.contentJson }));
+      const refreshed = await listWorkspaceItems(token, rootFolderId);
+      setItems(refreshed);
+      setActiveNoteId(created.id);
+      setModal({ type: 'none' });
+    } catch (err) {
+      handleDriveFailure(err);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const dirtyNoteIds = useMemo(() => new Set(Object.keys(drafts)), [drafts]);
+
+  const breadcrumbs = useMemo(() => {
+    const trail: Array<{ id: string; label: string; isNote: boolean }> = [];
+    let currentId: string | undefined = activeNoteId ?? selectedContainerId;
+    let guard = 0;
+
+    while (currentId && currentId !== rootFolderId && guard < 12) {
+      const node: WorkspaceItem | undefined = items[currentId];
+      if (!node) break;
+      trail.unshift({
+        id: node.id,
+        label: node.displayName,
+        isNote: node.kind === 'note',
+      });
+      currentId = node.parentId;
+      guard++;
+    }
+
+    return trail;
+  }, [activeNoteId, selectedContainerId, items, rootFolderId]);
+
+  if (needsAuth) {
+    return (
+      <AuthGate
+        existingEmail={user?.email ?? null}
+        isSigningIn={isSigningIn}
+        errorMessage={authError}
+        onSignIn={() => void handleLogin()}
+      />
+    );
+  }
+
+  const activeNote = activeNoteId ? items[activeNoteId] ?? null : null;
+  const activeContainer =
+    !activeNote && selectedContainerId && selectedContainerId !== rootFolderId
+      ? items[selectedContainerId] ?? null
+      : null;
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-6 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex min-w-0 items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((prev) => !prev)}
+            aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          >
+            {sidebarOpen ? (
+              <PanelLeftClose className="h-4 w-4" />
+            ) : (
+              <PanelLeft className="h-4 w-4" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleSelectContainer(rootFolderId)}
+            className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 dark:text-slate-100"
+          >
+            SketchFolio
+          </button>
+
+          {breadcrumbs.length > 0 && (
+            <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-1 text-xs sm:flex">
+              {breadcrumbs.map((crumb) => (
+                <div key={crumb.id} className="flex min-w-0 items-center gap-1">
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!crumb.isNote) handleSelectContainer(crumb.id);
+                    }}
+                    className={`max-w-[160px] truncate rounded px-1.5 py-0.5 transition-colors ${
+                      crumb.isNote
+                        ? 'font-medium text-slate-900 dark:text-slate-100'
+                        : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {crumb.label}
+                  </button>
+                </div>
+              ))}
+            </nav>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              const token = requireToken();
+              if (token) void loadWorkspace(token);
+            }}
+            disabled={isSyncing}
+            title="Refresh from Google Drive"
+            aria-label="Refresh from Google Drive"
+            className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span className="hidden md:inline">Sync</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+            aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+            className="rounded-lg border border-slate-200 p-1.5 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          >
+            {theme === 'light' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
+          </button>
+
+          {user && (
+            <div className="flex items-center gap-2 border-l border-slate-200 pl-2.5 dark:border-slate-800">
+              <span className="hidden max-w-[160px] truncate text-xs text-slate-600 lg:inline dark:text-slate-300">
+                {user.email}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                title="Sign out"
+                aria-label="Sign out"
+                className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Sign out</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {workspaceError && (
+        <div className="flex items-center justify-between border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+          <span>{workspaceError}</span>
+          <button
+            type="button"
+            onClick={() => setWorkspaceError(null)}
+            className="font-medium underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {sidebarOpen && (
+          <SidebarTree
+            rootFolderId={rootFolderId}
+            items={items}
+            activeNoteId={activeNoteId}
+            selectedContainerId={selectedContainerId || rootFolderId}
+            dirtyNoteIds={dirtyNoteIds}
+            isLoading={isSyncing && Object.keys(items).length === 0}
+            onSelectNote={(noteId) => void handleSelectNote(noteId)}
+            onSelectContainer={handleSelectContainer}
+            onOpenCreate={(kind, parentId) =>
+              setModal({ type: 'create', kind, parentId: parentId || rootFolderId })
+            }
+            onOpenRename={(item) => setModal({ type: 'rename', item })}
+            onOpenMove={(item) => setModal({ type: 'move', item })}
+            onDuplicateNote={(item) => setModal({ type: 'confirmDuplicate', note: item })}
+            onRequestDelete={(item) =>
+              setModal({
+                type: 'confirmDelete',
+                item,
+                descendantCount: countAllDescendants(item.id),
+              })
+            }
+            onImportFiles={(files, parentId) => void handleImportFiles(files, parentId)}
+          />
+        )}
+
+        <main className="min-w-0 flex-1 overflow-hidden">
+          {activeNote ? (
+            isLoadingNote && noteContents[activeNote.id] === undefined ? (
+              <div className="flex h-full items-center justify-center bg-slate-50 dark:bg-slate-950">
+                <div className="text-center">
+                  <RefreshCw className="mx-auto h-6 w-6 animate-spin text-indigo-600" />
+                  <p className="mt-2.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+                    Loading &ldquo;{activeNote.displayName}&rdquo; from Google Drive...
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <ExcalidrawWorkspace
+                note={activeNote}
+                rawJson={
+                  noteContents[activeNote.id] ??
+                  '{"type":"excalidraw","version":2,"elements":[],"appState":{"viewBackgroundColor":"#ffffff"},"files":{}}'
+                }
+                draft={drafts[activeNote.id]}
+                discardVersion={discardVersion}
+                theme={theme}
+                autosaveEnabled={autosaveEnabled}
+                saveStatus={saveStatusByNote[activeNote.id] ?? 'idle'}
+                saveErrorMessage={saveErrorByNote[activeNote.id] ?? null}
+                onToggleAutosave={() => {
+                  setAutosaveEnabled((prev) => {
+                    const next = !prev;
+                    if (next && activeNoteId) {
+                      const pending = latestDraftsRef.current[activeNoteId];
+                      if (pending) {
+                        void performSaveNote(activeNoteId, pending);
+                      }
+                    } else if (!next && activeNoteId) {
+                      clearNoteAutosaveTimer(activeNoteId);
+                    }
+                    return next;
+                  });
+                }}
+                onDraftChange={handleDraftChange}
+                onSaveNow={(serializedJson, elementsCount) =>
+                  handleSaveNoteNow(activeNote.id, serializedJson, elementsCount)
+                }
+                onRequestDiscard={() => {
+                  setModal({ type: 'confirmDiscard', note: activeNote });
+                }}
+              />
+            )
+          ) : (
+            <ContainerOverview
+              container={activeContainer}
+              rootFolderId={rootFolderId}
+              items={items}
+              dirtyNoteIds={dirtyNoteIds}
+              onSelectNote={(noteId) => void handleSelectNote(noteId)}
+              onSelectContainer={handleSelectContainer}
+              onOpenCreate={(kind, parentId) =>
+                setModal({ type: 'create', kind, parentId: parentId || rootFolderId })
+              }
+              onRequestRename={(item) => setModal({ type: 'rename', item })}
+              onRequestMove={(item) => setModal({ type: 'move', item })}
+              onRequestDelete={(item) =>
+                setModal({
+                  type: 'confirmDelete',
+                  item,
+                  descendantCount: countAllDescendants(item.id),
+                })
+              }
+            />
+          )}
+        </main>
+      </div>
+
+      {modal.type === 'create' && (
+        <CreateItemModal
+          initialKind={modal.kind}
+          initialParentId={modal.parentId}
+          rootFolderId={rootFolderId}
+          items={items}
+          isSubmitting={isMutating}
+          onClose={() => setModal({ type: 'none' })}
+          onCreate={handleCreateItem}
+        />
+      )}
+
+      {modal.type === 'rename' && (
+        <RenameItemModal
+          item={modal.item}
+          isSubmitting={isMutating}
+          onClose={() => setModal({ type: 'none' })}
+          onConfirmRename={handleConfirmRename}
+        />
+      )}
+
+      {modal.type === 'move' && (
+        <MoveItemModal
+          item={modal.item}
+          rootFolderId={rootFolderId}
+          items={items}
+          isSubmitting={isMutating}
+          onClose={() => setModal({ type: 'none' })}
+          onConfirmMove={handleConfirmMove}
+        />
+      )}
+
+      {modal.type === 'confirmDelete' && (
+        <ConfirmActionModal
+          title={`Delete ${modal.item.kind === 'notebook' ? 'Notebook' : 'Note'}`}
+          description={
+            modal.descendantCount > 0
+              ? `Delete "${modal.item.displayName}" and move its ${modal.descendantCount} nested item(s) to Google Drive Trash? You can restore them from Google Drive Trash if needed.`
+              : `Delete "${modal.item.displayName}" and move it to Google Drive Trash? You can restore it from Google Drive Trash if needed.`
+          }
+          confirmLabel="Delete"
+          tone="danger"
+          isSubmitting={isMutating}
+          errorMessage={workspaceError}
+          onClose={() => {
+            setWorkspaceError(null);
+            setModal({ type: 'none' });
+          }}
+          onConfirm={handleConfirmDelete}
+        />
+      )}
+
+      {modal.type === 'confirmDiscard' && (
+        <ConfirmActionModal
+          title="Discard Unsaved Canvas Edits"
+          description={`Discard your local unsaved changes to "${modal.note.displayName}" and revert to the version currently stored in Google Drive?`}
+          confirmLabel="Discard Edits"
+          tone="danger"
+          isSubmitting={false}
+          onClose={() => setModal({ type: 'none' })}
+          onConfirm={() => {
+            clearNoteAutosaveTimer(modal.note.id);
+            delete latestDraftsRef.current[modal.note.id];
+            setDrafts((prev) => {
+              const next = { ...prev };
+              delete next[modal.note.id];
+              return next;
+            });
+            setSaveStatusByNote((prev) => ({ ...prev, [modal.note.id]: 'idle' }));
+            setSaveErrorByNote((prev) => ({ ...prev, [modal.note.id]: null }));
+            setDiscardVersion((v) => v + 1);
+            setModal({ type: 'none' });
+          }}
+        />
+      )}
+
+      {modal.type === 'confirmDuplicate' && (
+        <ConfirmActionModal
+          title="Duplicate Note in Google Drive"
+          description={`Create a new copy "${modal.note.displayName} (Copy)" inside the same Google Drive location?`}
+          confirmLabel="Create Copy"
+          tone="primary"
+          isSubmitting={isMutating}
+          onClose={() => setModal({ type: 'none' })}
+          onConfirm={handleConfirmDuplicate}
+        />
+      )}
+
+      {modal.type === 'confirmImport' && (
+        <ConfirmActionModal
+          title="Upload Imported Note to Google Drive"
+          description={`Save "${modal.fileName}" (${modal.elementsCount} elements) as a new Excalidraw note in Google Drive?`}
+          confirmLabel="Upload to Drive"
+          tone="primary"
+          isSubmitting={isMutating}
+          onClose={() => setModal({ type: 'none' })}
+          onConfirm={handleConfirmImport}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,585 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CaptureUpdateAction,
+  Excalidraw,
+  MainMenu,
+  WelcomeScreen,
+  exportToBlob,
+  exportToSvg,
+  getSceneVersion,
+  newElementWith,
+  restore,
+  serializeAsJSON,
+} from '@excalidraw/excalidraw';
+import type {
+  AppState,
+  BinaryFiles,
+  ExcalidrawImperativeAPI,
+} from '@excalidraw/excalidraw/types';
+import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
+import { Check, Download, PenTool, RefreshCw, RotateCcw, Save } from 'lucide-react';
+import type { PendingNoteDraft, WorkspaceItem } from '../types/notes';
+
+export type NoteSaveStatus = 'idle' | 'pending' | 'saving' | 'saved' | 'error';
+
+const PEN_WIDTH_STORAGE_KEY = 'sketchfolio_pen_width';
+const DEFAULT_PEN_WIDTH = 0.4;
+const PEN_WIDTH_PRESETS = [
+  { label: '0.25', title: 'Ultra fine nib (~1.1px)', value: 0.25 },
+  { label: '0.4', title: 'Fine handwriting (~1.7px)', value: 0.4 },
+  { label: '0.7', title: 'Medium pen (~3.0px)', value: 0.7 },
+  { label: '1.0', title: 'Excalidraw thin (~4.3px)', value: 1.0 },
+  { label: '2.0', title: 'Marker (~8.5px)', value: 2.0 },
+];
+
+function clampPenWidth(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_PEN_WIDTH;
+  return Math.round(Math.min(4, Math.max(0.15, value)) * 100) / 100;
+}
+
+function formatPenWidth(value: number): string {
+  return value.toFixed(2).replace(/\.?0+$/, '');
+}
+
+interface ExcalidrawWorkspaceProps {
+  note: WorkspaceItem;
+  rawJson: string;
+  draft: PendingNoteDraft | undefined;
+  discardVersion: number;
+  theme: 'light' | 'dark';
+  autosaveEnabled: boolean;
+  saveStatus: NoteSaveStatus;
+  saveErrorMessage: string | null;
+  onToggleAutosave: () => void;
+  onDraftChange: (draft: PendingNoteDraft) => void;
+  onSaveNow: (serializedJson: string, elementsCount: number) => void;
+  onRequestDiscard: () => void;
+}
+
+export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
+  note,
+  rawJson,
+  draft,
+  discardVersion,
+  theme,
+  autosaveEnabled,
+  saveStatus,
+  saveErrorMessage,
+  onToggleAutosave,
+  onDraftChange,
+  onSaveNow,
+  onRequestDiscard,
+}) => {
+  const excalidrawAPIRef = useRef<ExcalidrawImperativeAPI | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [penMenuOpen, setPenMenuOpen] = useState(false);
+  const toolbarMenusRef = useRef<HTMLDivElement | null>(null);
+
+  const [penWidth, setPenWidth] = useState<number>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = Number.parseFloat(window.localStorage.getItem(PEN_WIDTH_STORAGE_KEY) ?? '');
+      if (Number.isFinite(saved) && saved >= 0.15 && saved <= 4) {
+        return clampPenWidth(saved);
+      }
+    }
+    return DEFAULT_PEN_WIDTH;
+  });
+
+  const penWidthRef = useRef(penWidth);
+  penWidthRef.current = penWidth;
+
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+
+  const onSaveNowRef = useRef(onSaveNow);
+  onSaveNowRef.current = onSaveNow;
+
+  const noteIdRef = useRef(note.id);
+  noteIdRef.current = note.id;
+
+  const isSaving = saveStatus === 'saving';
+
+  useEffect(() => {
+    window.localStorage.setItem(PEN_WIDTH_STORAGE_KEY, String(penWidth));
+  }, [penWidth]);
+
+  useEffect(() => {
+    if (!penMenuOpen && !exportMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (
+        toolbarMenusRef.current &&
+        !toolbarMenusRef.current.contains(event.target as Node)
+      ) {
+        setPenMenuOpen(false);
+        setExportMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    return () => window.removeEventListener('pointerdown', handlePointerDown);
+  }, [penMenuOpen, exportMenuOpen]);
+
+  const sourceJson = draft?.serializedJson ?? rawJson;
+
+  const initialData = useMemo(() => {
+    try {
+      const parsed = JSON.parse(sourceJson);
+      const restored = restore(
+        {
+          elements: parsed.elements ?? [],
+          appState: parsed.appState ?? {},
+          files: parsed.files ?? {},
+        },
+        null,
+        null
+      );
+      return {
+        elements: restored.elements,
+        appState: {
+          ...restored.appState,
+          currentItemStrokeWidth: penWidthRef.current,
+          theme,
+        },
+        files: restored.files,
+      };
+    } catch {
+      return {
+        elements: [],
+        appState: {
+          viewBackgroundColor: '#ffffff',
+          currentItemStrokeWidth: penWidthRef.current,
+          theme,
+        },
+        files: {},
+      };
+    }
+    // Re-compute only when switching notes or explicitly discarding edits
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [note.id, discardVersion]);
+
+  const driveSceneVersion = useMemo(() => {
+    try {
+      const parsed = JSON.parse(rawJson);
+      return getSceneVersion(parsed.elements ?? []);
+    } catch {
+      return 0;
+    }
+  }, [rawJson]);
+
+  const lastReportedVersionRef = useRef<number>(draft?.sceneVersion ?? driveSceneVersion);
+
+  useEffect(() => {
+    lastReportedVersionRef.current = draft?.sceneVersion ?? driveSceneVersion;
+  }, [note.id, driveSceneVersion, draft?.sceneVersion]);
+
+  const isDirty = Boolean(draft && draft.sceneVersion !== driveSceneVersion);
+
+  const handleExcalidrawAPI = useCallback((api: ExcalidrawImperativeAPI) => {
+    excalidrawAPIRef.current = api;
+  }, []);
+
+  const applyPenWidth = useCallback((nextValue: number) => {
+    const nextWidth = clampPenWidth(nextValue);
+    penWidthRef.current = nextWidth;
+    setPenWidth(nextWidth);
+
+    const api = excalidrawAPIRef.current;
+    if (!api) return;
+
+    const appState = api.getAppState();
+    const selectedIds = appState.selectedElementIds ?? {};
+    const allElements = api.getSceneElementsIncludingDeleted();
+    const hasSelectedFreedraw = allElements.some(
+      (el) => !el.isDeleted && selectedIds[el.id] && el.type === 'freedraw'
+    );
+
+    if (hasSelectedFreedraw) {
+      const updatedElements = allElements.map((el) =>
+        !el.isDeleted && selectedIds[el.id] && el.type === 'freedraw'
+          ? newElementWith(el, { strokeWidth: nextWidth })
+          : el
+      );
+      api.updateScene({
+        elements: updatedElements,
+        appState: { currentItemStrokeWidth: nextWidth },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+    } else {
+      api.updateScene({
+        appState: { currentItemStrokeWidth: nextWidth },
+      });
+    }
+  }, []);
+
+  const handleActivatePenTool = useCallback(() => {
+    const api = excalidrawAPIRef.current;
+    if (api) {
+      api.setActiveTool({ type: 'freedraw' });
+      api.updateScene({
+        appState: { currentItemStrokeWidth: penWidthRef.current },
+      });
+    }
+    setPenMenuOpen(false);
+  }, []);
+
+  const handleCanvasChange = useCallback(
+    (elements: readonly ExcalidrawElement[], appState: AppState, files: BinaryFiles) => {
+      if (
+        typeof appState.currentItemStrokeWidth === 'number' &&
+        Math.abs(appState.currentItemStrokeWidth - penWidthRef.current) > 0.001
+      ) {
+        const externalWidth = clampPenWidth(appState.currentItemStrokeWidth);
+        penWidthRef.current = externalWidth;
+        queueMicrotask(() => {
+          setPenWidth(externalWidth);
+        });
+      }
+
+      const version = getSceneVersion(elements);
+      if (version === lastReportedVersionRef.current) {
+        return;
+      }
+      lastReportedVersionRef.current = version;
+      const targetNoteId = noteIdRef.current;
+      const activeElements = elements.filter((el) => !el.isDeleted);
+      const serializedJson = serializeAsJSON(elements, appState, files, 'local');
+      queueMicrotask(() => {
+        onDraftChangeRef.current({
+          noteId: targetNoteId,
+          serializedJson,
+          elementsCount: activeElements.length,
+          sceneVersion: version,
+        });
+      });
+    },
+    []
+  );
+
+  const uiOptions = useMemo(
+    () => ({
+      canvasActions: {
+        saveToActiveFile: false,
+        loadScene: false,
+        toggleTheme: false,
+      },
+    }),
+    []
+  );
+
+  const excalidrawChildren = useMemo(
+    () => (
+      <>
+        <MainMenu>
+          <MainMenu.DefaultItems.ClearCanvas />
+          <MainMenu.DefaultItems.ChangeCanvasBackground />
+          <MainMenu.DefaultItems.Export />
+          <MainMenu.DefaultItems.SaveAsImage />
+          <MainMenu.DefaultItems.Help />
+        </MainMenu>
+        <WelcomeScreen>
+          <WelcomeScreen.Hints.ToolbarHint />
+          <WelcomeScreen.Hints.MenuHint />
+        </WelcomeScreen>
+      </>
+    ),
+    []
+  );
+
+  const triggerSave = useCallback(() => {
+    const api = excalidrawAPIRef.current;
+    if (!api) {
+      if (draft) {
+        onSaveNowRef.current(draft.serializedJson, draft.elementsCount);
+      }
+      return;
+    }
+    const elements = api.getSceneElements();
+    const appState = api.getAppState();
+    const files = api.getFiles();
+    const activeCount = elements.filter((el) => !el.isDeleted).length;
+    const json = serializeAsJSON(elements, appState, files, 'local');
+    onSaveNowRef.current(json, activeCount);
+  }, [draft]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        triggerSave();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [triggerSave]);
+
+  const handleExport = async (format: 'png' | 'svg' | 'excalidraw') => {
+    setExportMenuOpen(false);
+    const api = excalidrawAPIRef.current;
+    if (!api) return;
+    const elements = api.getSceneElements();
+    const appState = api.getAppState();
+    const files = api.getFiles();
+    const safeName = note.displayName.replace(/[^\w\- ]+/g, '_') || 'note';
+
+    if (format === 'excalidraw') {
+      const json = serializeAsJSON(elements, appState, files, 'local');
+      const blob = new Blob([json], { type: 'application/json' });
+      downloadBlob(blob, `${safeName}.excalidraw`);
+      return;
+    }
+
+    if (format === 'svg') {
+      const svg = await exportToSvg({ elements, appState, files });
+      const svgText = new XMLSerializer().serializeToString(svg);
+      const blob = new Blob([svgText], { type: 'image/svg+xml' });
+      downloadBlob(blob, `${safeName}.svg`);
+      return;
+    }
+
+    const blob = await exportToBlob({
+      elements,
+      appState,
+      files,
+      mimeType: 'image/png',
+    });
+    downloadBlob(blob, `${safeName}.png`);
+  };
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex min-w-0 items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+          <span className="truncate font-medium text-slate-900 dark:text-slate-100">
+            {note.displayName}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="font-mono tabular-nums whitespace-nowrap">
+            {draft?.elementsCount ?? note.elementsCount ?? 0} elements
+          </span>
+          <span aria-hidden="true">·</span>
+          <span
+            className={`flex items-center gap-1 whitespace-nowrap ${
+              saveStatus === 'error'
+                ? 'font-medium text-rose-600 dark:text-rose-400'
+                : isSaving
+                ? 'text-indigo-600 dark:text-indigo-400'
+                : ''
+            }`}
+            title={saveErrorMessage ?? undefined}
+          >
+            {isSaving && <RefreshCw className="h-3 w-3 animate-spin" />}
+            {!isSaving && !isDirty && saveStatus !== 'error' && (
+              <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+            )}
+            <span>
+              {saveStatus === 'error'
+                ? 'Save failed'
+                : isSaving
+                ? 'Saving to Drive...'
+                : isDirty
+                ? autosaveEnabled
+                  ? 'Pending autosave...'
+                  : 'Unsaved edits'
+                : 'Saved to Drive'}
+            </span>
+          </span>
+        </div>
+
+        <div ref={toolbarMenusRef} className="flex items-center gap-2 shrink-0">
+          {isDirty && (
+            <button
+              type="button"
+              onClick={onRequestDiscard}
+              disabled={isSaving}
+              className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Discard</span>
+            </button>
+          )}
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setExportMenuOpen(false);
+                setPenMenuOpen((prev) => !prev);
+              }}
+              aria-expanded={penMenuOpen}
+              className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+              title="Adjust handwriting and stroke width"
+            >
+              <PenTool className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+              <span className="font-mono tabular-nums">Pen · {formatPenWidth(penWidth)}</span>
+            </button>
+
+            {penMenuOpen && (
+              <div className="absolute right-0 top-9 z-40 w-72 rounded-xl border border-slate-200 bg-white p-3.5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    Handwriting Width
+                  </span>
+                  <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                    {formatPenWidth(penWidth)} ({(penWidth * 4.25).toFixed(1)}px)
+                  </span>
+                </div>
+
+                <div className="mt-2.5 flex h-9 items-center justify-center rounded-lg border border-slate-100 bg-slate-50 px-3 dark:border-slate-800 dark:bg-slate-950/60">
+                  <svg viewBox="0 0 220 24" className="h-6 w-full text-slate-900 dark:text-slate-100">
+                    <path
+                      d="M 8 15 Q 42 5, 76 14 T 144 12 T 212 13"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeLinecap="round"
+                      strokeWidth={Math.min(14, Math.max(0.8, penWidth * 4.25))}
+                    />
+                  </svg>
+                </div>
+
+                <div className="mt-3 grid grid-cols-5 gap-1.5">
+                  {PEN_WIDTH_PRESETS.map((preset) => {
+                    const isSelected = Math.abs(penWidth - preset.value) < 0.03;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        title={preset.title}
+                        onClick={() => applyPenWidth(preset.value)}
+                        className={`rounded-md border py-1 font-mono text-[11px] tabular-nums transition-colors ${
+                          isSelected
+                            ? 'border-indigo-600 bg-indigo-50 font-semibold text-indigo-700 dark:border-indigo-500 dark:bg-indigo-950/60 dark:text-indigo-300'
+                            : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-3">
+                  <input
+                    type="range"
+                    min={0.15}
+                    max={4}
+                    step={0.05}
+                    value={penWidth}
+                    onChange={(e) => applyPenWidth(Number.parseFloat(e.target.value))}
+                    aria-label="Handwriting stroke width"
+                    className="h-1.5 w-full cursor-pointer accent-indigo-600"
+                  />
+                  <div className="mt-1 flex justify-between text-[10px] text-slate-400">
+                    <span>Fine (0.15)</span>
+                    <span>Default (0.4)</span>
+                    <span>Thick (4.0)</span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleActivatePenTool}
+                  className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500"
+                >
+                  <PenTool className="h-3.5 w-3.5" />
+                  <span>Draw with Pen Tool</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleAutosave}
+            aria-pressed={autosaveEnabled}
+            className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              autosaveEnabled
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
+                : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+          >
+            {autosaveEnabled ? 'Autosave on' : 'Autosave off'}
+          </button>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setPenMenuOpen(false);
+                setExportMenuOpen((prev) => !prev);
+              }}
+              className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Export</span>
+            </button>
+            {exportMenuOpen && (
+              <div className="absolute right-0 top-9 z-40 w-44 rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+                <button
+                  type="button"
+                  onClick={() => void handleExport('png')}
+                  className="block w-full px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Download PNG Image
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('svg')}
+                  className="block w-full px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Download SVG Vector
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('excalidraw')}
+                  className="block w-full px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Download .excalidraw
+                </button>
+              </div>
+            )}
+          </div>
+
+          {(!autosaveEnabled || saveStatus === 'error') && (
+            <button
+              type="button"
+              onClick={triggerSave}
+              disabled={isSaving || (!isDirty && saveStatus !== 'error')}
+              className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                isDirty || saveStatus === 'error'
+                  ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                  : 'border border-slate-200 bg-slate-50 text-slate-400 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-500'
+              }`}
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{saveStatus === 'error' ? 'Retry save' : isSaving ? 'Saving...' : 'Save to Drive'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="excalidraw-wrapper relative flex-1 overflow-hidden">
+        <Excalidraw
+          key={`${note.id}-${discardVersion}`}
+          excalidrawAPI={handleExcalidrawAPI}
+          initialData={initialData}
+          theme={theme}
+          name={note.displayName}
+          onChange={handleCanvasChange}
+          UIOptions={uiOptions}
+        >
+          {excalidrawChildren}
+        </Excalidraw>
+      </div>
+    </div>
+  );
+};
+
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
