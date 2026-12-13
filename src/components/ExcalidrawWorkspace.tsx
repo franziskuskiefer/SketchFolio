@@ -17,13 +17,14 @@ import type {
   ExcalidrawImperativeAPI,
 } from '@excalidraw/excalidraw/types';
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
-import { Check, Download, PenTool, RefreshCw, RotateCcw, Save } from 'lucide-react';
+import { Check, Download, Palette, PanelLeftClose, PenTool, RefreshCw, RotateCcw, Save } from 'lucide-react';
 import type { PendingNoteDraft, WorkspaceItem } from '../types/notes';
 
 export type NoteSaveStatus = 'idle' | 'pending' | 'saving' | 'saved' | 'error';
 
 const PEN_WIDTH_STORAGE_KEY = 'sketchfolio_pen_width';
 const ONE_FINGER_PAN_STORAGE_KEY = 'sketchfolio_pen_one_finger_pan';
+const AUTO_HIDE_PANEL_STORAGE_KEY = 'sketchfolio_auto_hide_style_panel';
 const DEFAULT_PEN_WIDTH = 0.4;
 const PEN_WIDTH_PRESETS = [
   { label: '0.25', title: 'Ultra fine nib (~1.1px)', value: 0.25 },
@@ -94,11 +95,28 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     return true;
   });
 
+  const [autoHideStylePanel, setAutoHideStylePanel] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem(AUTO_HIDE_PANEL_STORAGE_KEY);
+      if (saved === 'false') return false;
+    }
+    return true;
+  });
+
+  const [stylePanelHidden, setStylePanelHidden] = useState<boolean>(false);
+  const [hasDesktopStylePanel, setHasDesktopStylePanel] = useState<boolean>(false);
+
   const penWidthRef = useRef(penWidth);
   penWidthRef.current = penWidth;
 
   const oneFingerPanRef = useRef(oneFingerPanEnabled);
   oneFingerPanRef.current = oneFingerPanEnabled;
+
+  const autoHideStylePanelRef = useRef(autoHideStylePanel);
+  autoHideStylePanelRef.current = autoHideStylePanel;
+
+  const stylePanelHiddenRef = useRef(stylePanelHidden);
+  stylePanelHiddenRef.current = stylePanelHidden;
 
   const canvasWrapperRef = useRef<HTMLDivElement | null>(null);
   const activePenPointersRef = useRef<Set<number>>(new Set());
@@ -133,6 +151,33 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   useEffect(() => {
     window.localStorage.setItem(ONE_FINGER_PAN_STORAGE_KEY, String(oneFingerPanEnabled));
   }, [oneFingerPanEnabled]);
+
+  useEffect(() => {
+    window.localStorage.setItem(AUTO_HIDE_PANEL_STORAGE_KEY, String(autoHideStylePanel));
+  }, [autoHideStylePanel]);
+
+  const syncDesktopStylePanelPresence = useCallback(() => {
+    const wrapper = canvasWrapperRef.current;
+    if (!wrapper) return;
+    const isMobile = Boolean(wrapper.querySelector('.excalidraw--mobile'));
+    const hasLeftActions = Boolean(wrapper.querySelector('.selected-shape-actions'));
+    setHasDesktopStylePanel(!isMobile && hasLeftActions);
+  }, []);
+
+  useEffect(() => {
+    const wrapper = canvasWrapperRef.current;
+    if (!wrapper) return;
+    syncDesktopStylePanelPresence();
+
+    const resizeObserver = new ResizeObserver(() => {
+      syncDesktopStylePanelPresence();
+    });
+    resizeObserver.observe(wrapper);
+
+    return () => {
+      resizeObserver.disconnect();
+    };
+  }, [note.id, discardVersion, syncDesktopStylePanelPresence]);
 
   useEffect(() => {
     const wrapper = canvasWrapperRef.current;
@@ -179,6 +224,14 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       if (e.pointerType === 'pen') {
         activePenPointersRef.current.add(e.pointerId);
         resetPanGesture();
+        if (
+          e.target instanceof HTMLCanvasElement &&
+          autoHideStylePanelRef.current &&
+          !stylePanelHiddenRef.current
+        ) {
+          stylePanelHiddenRef.current = true;
+          setStylePanelHidden(true);
+        }
         return;
       }
 
@@ -368,9 +421,13 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
   const isDirty = Boolean(draft && draft.sceneVersion !== driveSceneVersion);
 
-  const handleExcalidrawAPI = useCallback((api: ExcalidrawImperativeAPI) => {
-    excalidrawAPIRef.current = api;
-  }, []);
+  const handleExcalidrawAPI = useCallback(
+    (api: ExcalidrawImperativeAPI) => {
+      excalidrawAPIRef.current = api;
+      window.requestAnimationFrame(() => syncDesktopStylePanelPresence());
+    },
+    [syncDesktopStylePanelPresence]
+  );
 
   const applyPenWidth = useCallback((nextValue: number) => {
     const nextWidth = clampPenWidth(nextValue);
@@ -445,6 +502,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
   const handleCanvasChange = useCallback(
     (elements: readonly ExcalidrawElement[], appState: AppState, files: BinaryFiles) => {
+      syncDesktopStylePanelPresence();
       if (
         typeof appState.currentItemStrokeWidth === 'number' &&
         Math.abs(appState.currentItemStrokeWidth - penWidthRef.current) > 0.001
@@ -488,7 +546,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
       flushDraftSnapshot(targetNoteId, elements, appState, files, version);
     },
-    [flushDraftSnapshot]
+    [flushDraftSnapshot, syncDesktopStylePanelPresence]
   );
 
   const uiOptions = useMemo(
@@ -747,6 +805,35 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                   </button>
                 </div>
 
+                <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+                  <div>
+                    <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                      Auto-hide left panel
+                    </div>
+                    <div className="text-[10px] leading-snug text-slate-400">
+                      Minimize Excalidraw style panel when writing with pen
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoHideStylePanel}
+                    aria-label="Toggle auto-hide left panel when writing with pen"
+                    onClick={() => setAutoHideStylePanel((prev) => !prev)}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      autoHideStylePanel
+                        ? 'bg-indigo-600'
+                        : 'bg-slate-200 dark:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                        autoHideStylePanel ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={handleActivatePenTool}
@@ -758,6 +845,33 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
               </div>
             )}
           </div>
+
+          {hasDesktopStylePanel && (
+            <button
+              type="button"
+              onClick={() => setStylePanelHidden((prev) => !prev)}
+              aria-pressed={!stylePanelHidden}
+              title={
+                stylePanelHidden
+                  ? 'Show Excalidraw left style panel'
+                  : 'Hide Excalidraw left style panel'
+              }
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                stylePanelHidden
+                  ? 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                  : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-300'
+              }`}
+            >
+              {stylePanelHidden ? (
+                <Palette className="h-3.5 w-3.5" />
+              ) : (
+                <PanelLeftClose className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {stylePanelHidden ? 'Show styles' : 'Hide styles'}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -831,8 +945,22 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
       <div
         ref={canvasWrapperRef}
-        className="excalidraw-wrapper relative isolate z-0 min-h-0 min-w-0 flex-1 overflow-hidden"
+        className={`excalidraw-wrapper relative isolate z-0 min-h-0 min-w-0 flex-1 overflow-hidden ${
+          stylePanelHidden ? 'excalidraw-hide-left-panel' : ''
+        }`}
       >
+        {hasDesktopStylePanel && stylePanelHidden && (
+          <button
+            type="button"
+            onClick={() => setStylePanelHidden(false)}
+            title="Show Excalidraw style panel"
+            aria-label="Show Excalidraw style panel"
+            className="absolute left-4 top-[68px] z-[4] flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200/90 bg-white/95 text-slate-700 shadow-xs backdrop-blur-xs transition-colors hover:bg-slate-50 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Palette className="h-4 w-4" />
+          </button>
+        )}
+
         <Excalidraw
           key={`${note.id}-${discardVersion}`}
           excalidrawAPI={handleExcalidrawAPI}
