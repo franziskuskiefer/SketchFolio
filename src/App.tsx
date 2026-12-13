@@ -10,10 +10,12 @@ import {
 } from 'lucide-react';
 import {
   type GoogleUser,
-  getAccessToken,
+  ensureFreshAccessToken,
+  getSavedUserHint,
   googleSignIn,
   invalidateAccessToken,
   logout,
+  restoreGoogleSessionSilent,
 } from './services/googleAuth';
 import {
   DriveAuthError,
@@ -69,9 +71,14 @@ type ModalState =
       parentId: string;
     };
 
+const SESSION_LOCATION_KEY = 'sketchfolio_active_view';
+
 export default function App() {
-  const [user, setUser] = useState<GoogleUser | null>(null);
+  const [user, setUser] = useState<GoogleUser | null>(() => getSavedUserHint());
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
+  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(() =>
+    Boolean(getSavedUserHint())
+  );
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -138,6 +145,35 @@ export default function App() {
     window.localStorage.setItem('sketchfolio_theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    const resetViewportScroll = () => {
+      if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+    };
+    window.addEventListener('scroll', resetViewportScroll, { passive: true });
+    window.addEventListener('focusin', resetViewportScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', resetViewportScroll);
+      window.removeEventListener('focusin', resetViewportScroll);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (needsAuth) return;
+    try {
+      window.sessionStorage.setItem(
+        SESSION_LOCATION_KEY,
+        JSON.stringify({
+          containerId: selectedContainerId,
+          noteId: activeNoteId,
+        })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [needsAuth, selectedContainerId, activeNoteId]);
+
   const handleDriveFailure = useCallback((err: unknown) => {
     if (err instanceof DriveAuthError) {
       invalidateAccessToken();
@@ -150,15 +186,58 @@ export default function App() {
   }, []);
 
   const loadWorkspace = useCallback(
-    async (token: string) => {
+    async (token: string, restoreLastLocation = false) => {
       setIsSyncing(true);
       setWorkspaceError(null);
       try {
         const rootId = await ensureRootFolder(token);
         setRootFolderId(rootId);
-        setSelectedContainerId((prev) => (prev ? prev : rootId));
         const loadedItems = await listWorkspaceItems(token, rootId);
         setItems(loadedItems);
+
+        let nextContainerId = rootId;
+        let nextNoteId: string | null = null;
+
+        if (restoreLastLocation) {
+          try {
+            const raw = window.sessionStorage.getItem(SESSION_LOCATION_KEY);
+            if (raw) {
+              const saved = JSON.parse(raw) as {
+                containerId?: string;
+                noteId?: string | null;
+              };
+              if (saved.noteId && loadedItems[saved.noteId]?.kind === 'note') {
+                nextNoteId = saved.noteId;
+                nextContainerId = loadedItems[saved.noteId].parentId || rootId;
+              } else if (
+                saved.containerId &&
+                (saved.containerId === rootId || loadedItems[saved.containerId]?.kind === 'notebook')
+              ) {
+                nextContainerId = saved.containerId;
+              }
+            }
+          } catch {
+            // Ignore malformed saved location
+          }
+        }
+
+        setSelectedContainerId((prev) =>
+          restoreLastLocation ? nextContainerId : prev ? prev : rootId
+        );
+
+        if (nextNoteId) {
+          setIsLoadingNote(true);
+          try {
+            const content = await getDriveNoteContent(token, nextNoteId);
+            setNoteContents((prev) => ({ ...prev, [nextNoteId]: content }));
+            setActiveNoteId(nextNoteId);
+          } catch (noteErr) {
+            setActiveNoteId(null);
+            throw noteErr;
+          } finally {
+            setIsLoadingNote(false);
+          }
+        }
       } catch (err) {
         handleDriveFailure(err);
       } finally {
@@ -168,6 +247,34 @@ export default function App() {
     [handleDriveFailure]
   );
 
+  useEffect(() => {
+    let cancelled = false;
+    if (!getSavedUserHint()) {
+      setIsRestoringSession(false);
+      return;
+    }
+
+    (async () => {
+      try {
+        const restored = await restoreGoogleSessionSilent();
+        if (cancelled) return;
+        if (restored) {
+          setUser(restored.user);
+          setNeedsAuth(false);
+          setAuthError(null);
+          await loadWorkspace(restored.accessToken, true);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsRestoringSession(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadWorkspace]);
 
   const handleLogin = async () => {
     setIsSigningIn(true);
@@ -176,7 +283,7 @@ export default function App() {
       const result = await googleSignIn();
       setUser(result.user);
       setNeedsAuth(false);
-      await loadWorkspace(result.accessToken);
+      await loadWorkspace(result.accessToken, true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
       setAuthError(msg);
@@ -198,7 +305,7 @@ export default function App() {
       if (inFlightSaveRef.current.has(noteId)) {
         return;
       }
-      const token = getAccessToken();
+      const token = await ensureFreshAccessToken();
       if (!token) {
         setNeedsAuth(true);
         setAuthError('Please sign in with Google to save your note to Google Drive.');
@@ -338,6 +445,11 @@ export default function App() {
     }
     autosaveTimersRef.current.clear();
     latestDraftsRef.current = {};
+    try {
+      window.sessionStorage.removeItem(SESSION_LOCATION_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     await logout();
     setUser(null);
     setNeedsAuth(true);
@@ -351,39 +463,41 @@ export default function App() {
     setSaveErrorByNote({});
   };
 
-  const requireToken = (): string | null => {
-    const token = getAccessToken();
+  const requireFreshToken = useCallback(async (): Promise<string | null> => {
+    const token = await ensureFreshAccessToken();
     if (!token) {
       setNeedsAuth(true);
       setAuthError('Please sign in with Google to access Google Drive.');
       return null;
     }
     return token;
-  };
+  }, []);
 
   const handleSelectNote = async (noteId: string) => {
     if (activeNoteId && activeNoteId !== noteId) {
       flushPendingNote(activeNoteId);
     }
-    setActiveNoteId(noteId);
     const noteItem = items[noteId];
     if (noteItem) {
       setSelectedContainerId(noteItem.parentId);
     }
 
     if (noteContents[noteId] !== undefined) {
+      setActiveNoteId(noteId);
       return;
     }
 
-    const token = requireToken();
+    const token = await requireFreshToken();
     if (!token) return;
 
+    setActiveNoteId(noteId);
     setIsLoadingNote(true);
     setWorkspaceError(null);
     try {
       const content = await getDriveNoteContent(token, noteId);
       setNoteContents((prev) => ({ ...prev, [noteId]: content }));
     } catch (err) {
+      setActiveNoteId(null);
       handleDriveFailure(err);
     } finally {
       setIsLoadingNote(false);
@@ -425,7 +539,7 @@ export default function App() {
     color?: string;
     templateId?: NoteTemplateId;
   }) => {
-    const token = requireToken();
+    const token = await requireFreshToken();
     if (!token) return;
 
     setIsMutating(true);
@@ -472,7 +586,7 @@ export default function App() {
     newName: string,
     newColor?: string
   ) => {
-    const token = requireToken();
+    const token = await requireFreshToken();
     if (!token) return;
 
     setIsMutating(true);
@@ -490,7 +604,7 @@ export default function App() {
   };
 
   const handleConfirmMove = async (item: WorkspaceItem, newParentId: string) => {
-    const token = requireToken();
+    const token = await requireFreshToken();
     if (!token) return;
 
     setIsMutating(true);
@@ -509,7 +623,7 @@ export default function App() {
 
   const handleConfirmDelete = async () => {
     if (modal.type !== 'confirmDelete') return;
-    const token = requireToken();
+    const token = await requireFreshToken();
     if (!token) return;
 
     const target = modal.item;
@@ -548,7 +662,7 @@ export default function App() {
 
   const handleConfirmDuplicate = async () => {
     if (modal.type !== 'confirmDuplicate') return;
-    const token = requireToken();
+    const token = await requireFreshToken();
     if (!token) return;
 
     const sourceNote = modal.note;
@@ -612,7 +726,7 @@ export default function App() {
 
   const handleConfirmImport = async () => {
     if (modal.type !== 'confirmImport') return;
-    const token = requireToken();
+    const token = await requireFreshToken();
     if (!token) return;
 
     setIsMutating(true);
@@ -659,6 +773,22 @@ export default function App() {
     return trail;
   }, [activeNoteId, selectedContainerId, items, rootFolderId]);
 
+  if (isRestoringSession) {
+    return (
+      <div className="fixed inset-0 flex items-center justify-center bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <div className="text-center">
+          <RefreshCw className="mx-auto h-6 w-6 animate-spin text-indigo-600" />
+          <p className="mt-3 text-sm font-medium text-slate-700 dark:text-slate-200">
+            Restoring your Google Drive session...
+          </p>
+          {user?.email && (
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{user.email}</p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (needsAuth) {
     return (
       <AuthGate
@@ -677,8 +807,8 @@ export default function App() {
       : null;
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <header className="flex h-14 shrink-0 items-center justify-between gap-6 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900">
+    <div className="fixed inset-0 flex flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <header className="relative z-30 flex h-14 shrink-0 items-center justify-between gap-6 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
@@ -731,8 +861,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              const token = requireToken();
-              if (token) void loadWorkspace(token);
+              void (async () => {
+                const token = await requireFreshToken();
+                if (token) await loadWorkspace(token);
+              })();
             }}
             disabled={isSyncing}
             title="Refresh from Google Drive"
@@ -815,7 +947,7 @@ export default function App() {
           />
         )}
 
-        <main className="min-w-0 flex-1 overflow-hidden">
+        <main className="relative z-0 min-w-0 flex-1 overflow-hidden">
           {activeNote ? (
             isLoadingNote && noteContents[activeNote.id] === undefined ? (
               <div className="flex h-full items-center justify-center bg-slate-50 dark:bg-slate-950">

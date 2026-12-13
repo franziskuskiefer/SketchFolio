@@ -97,11 +97,22 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const noteIdRef = useRef(note.id);
   noteIdRef.current = note.id;
 
+  const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const isSaving = saveStatus === 'saving';
 
   useEffect(() => {
     window.localStorage.setItem(PEN_WIDTH_STORAGE_KEY, String(penWidth));
   }, [penWidth]);
+
+  useEffect(() => {
+    return () => {
+      if (draftSyncTimerRef.current) {
+        clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+    };
+  }, [note.id, discardVersion]);
 
   useEffect(() => {
     if (!penMenuOpen && !exportMenuOpen) return;
@@ -221,6 +232,33 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     setPenMenuOpen(false);
   }, []);
 
+  const flushDraftSnapshot = useCallback(
+    (
+      targetNoteId: string,
+      elements: readonly ExcalidrawElement[],
+      appState: AppState,
+      files: BinaryFiles,
+      version: number
+    ) => {
+      if (draftSyncTimerRef.current) {
+        clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      lastReportedVersionRef.current = version;
+      const activeElements = elements.filter((el) => !el.isDeleted);
+      const serializedJson = serializeAsJSON(elements, appState, files, 'local');
+      queueMicrotask(() => {
+        onDraftChangeRef.current({
+          noteId: targetNoteId,
+          serializedJson,
+          elementsCount: activeElements.length,
+          sceneVersion: version,
+        });
+      });
+    },
+    []
+  );
+
   const handleCanvasChange = useCallback(
     (elements: readonly ExcalidrawElement[], appState: AppState, files: BinaryFiles) => {
       if (
@@ -238,20 +276,35 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       if (version === lastReportedVersionRef.current) {
         return;
       }
-      lastReportedVersionRef.current = version;
+
       const targetNoteId = noteIdRef.current;
-      const activeElements = elements.filter((el) => !el.isDeleted);
-      const serializedJson = serializeAsJSON(elements, appState, files, 'local');
-      queueMicrotask(() => {
-        onDraftChangeRef.current({
-          noteId: targetNoteId,
-          serializedJson,
-          elementsCount: activeElements.length,
-          sceneVersion: version,
-        });
-      });
+
+      // Defer JSON serialization and React parent updates while a pen/pointer stroke is actively moving
+      if (appState.cursorButton === 'down') {
+        if (draftSyncTimerRef.current) {
+          clearTimeout(draftSyncTimerRef.current);
+        }
+        draftSyncTimerRef.current = setTimeout(() => {
+          draftSyncTimerRef.current = null;
+          const api = excalidrawAPIRef.current;
+          if (!api || noteIdRef.current !== targetNoteId) return;
+          const liveElements = api.getSceneElementsIncludingDeleted();
+          const liveVersion = getSceneVersion(liveElements);
+          if (liveVersion === lastReportedVersionRef.current) return;
+          flushDraftSnapshot(
+            targetNoteId,
+            liveElements,
+            api.getAppState(),
+            api.getFiles(),
+            liveVersion
+          );
+        }, 250);
+        return;
+      }
+
+      flushDraftSnapshot(targetNoteId, elements, appState, files, version);
     },
-    []
+    [flushDraftSnapshot]
   );
 
   const uiOptions = useMemo(
@@ -285,18 +338,25 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   );
 
   const triggerSave = useCallback(() => {
+    if (draftSyncTimerRef.current) {
+      clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = null;
+    }
     const api = excalidrawAPIRef.current;
     if (!api) {
       if (draft) {
+        lastReportedVersionRef.current = draft.sceneVersion;
         onSaveNowRef.current(draft.serializedJson, draft.elementsCount);
       }
       return;
     }
     const elements = api.getSceneElements();
+    const allElements = api.getSceneElementsIncludingDeleted();
     const appState = api.getAppState();
     const files = api.getFiles();
     const activeCount = elements.filter((el) => !el.isDeleted).length;
     const json = serializeAsJSON(elements, appState, files, 'local');
+    lastReportedVersionRef.current = getSceneVersion(allElements);
     onSaveNowRef.current(json, activeCount);
   }, [draft]);
 
@@ -345,8 +405,8 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-900">
+    <div className="flex h-full min-h-0 min-w-0 flex-col">
+      <div className="relative z-20 flex shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex min-w-0 items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
           <span className="truncate font-medium text-slate-900 dark:text-slate-100">
             {note.displayName}
@@ -556,7 +616,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         </div>
       </div>
 
-      <div className="excalidraw-wrapper relative flex-1 overflow-hidden">
+      <div className="excalidraw-wrapper relative isolate z-0 min-h-0 min-w-0 flex-1 overflow-hidden">
         <Excalidraw
           key={`${note.id}-${discardVersion}`}
           excalidrawAPI={handleExcalidrawAPI}

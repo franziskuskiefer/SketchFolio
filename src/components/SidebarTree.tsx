@@ -323,7 +323,7 @@ export const SidebarTree: React.FC<SidebarTreeProps> = ({
   };
 
   return (
-    <aside className="flex h-full w-72 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+    <aside className="relative z-20 flex h-full w-72 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
       <div className="border-b border-slate-200 p-3 dark:border-slate-800">
         <div className="grid grid-cols-2 gap-2">
           <button
