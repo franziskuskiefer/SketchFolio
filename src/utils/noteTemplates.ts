@@ -1,4 +1,5 @@
 import {
+  FONT_FAMILY,
   convertToExcalidrawElements,
   newElementWith,
   serializeAsJSON,
@@ -21,6 +22,13 @@ export interface NoteTemplateMeta {
   description: string;
 }
 
+export function getCurrentDateNoteName(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export const NOTE_TEMPLATES: NoteTemplateMeta[] = [
   {
     id: 'blank',
@@ -31,6 +39,11 @@ export const NOTE_TEMPLATES: NoteTemplateMeta[] = [
     id: 'notebook_paper',
     name: 'Notebook Paper',
     description: 'Ruled sheet with margin line and locked background for handwriting.',
+  },
+  {
+    id: 'journal',
+    name: 'Daily Journal',
+    description: 'Dated page with focus, gratitude, to-do list, and ruled reflections.',
   },
   {
     id: 'cornell',
@@ -157,7 +170,210 @@ export function createNoteJsonFromTemplate(
         y: sheetY + 34,
         text: title,
         fontSize: 24,
+        fontFamily: FONT_FAMILY.Helvetica,
         strokeColor: '#0f172a',
+      },
+    ];
+  } else if (templateId === 'journal') {
+    const sheetX = 60;
+    const sheetY = 40;
+    const sheetWidth = 960;
+    const sheetHeight = 1340;
+    const contentX = sheetX + 36;
+    const contentWidth = sheetWidth - 72;
+
+    const readableDate = new Intl.DateTimeFormat(undefined, {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+    }).format(new Date());
+
+    const todoColumnX = contentX;
+    const todoColumnWidth = 328;
+    const todoItems: SkeletonList = [];
+    for (let i = 0; i < 11; i++) {
+      const rowY = 424 + i * 66;
+      todoItems.push(
+        {
+          type: 'rectangle',
+          x: todoColumnX + 18,
+          y: rowY,
+          width: 20,
+          height: 20,
+          backgroundColor: '#ffffff',
+          strokeColor: '#64748b',
+          fillStyle: 'solid',
+          strokeWidth: 1,
+          roughness: 0,
+        },
+        {
+          type: 'line',
+          x: todoColumnX + 50,
+          y: rowY + 20,
+          width: todoColumnWidth - 70,
+          height: 0,
+          points: linePoints(todoColumnWidth - 70, 0),
+          strokeColor: '#cbd5e1',
+          strokeWidth: 0.75,
+          roughness: 0,
+        }
+      );
+    }
+
+    const notesColumnX = contentX + todoColumnWidth + 24;
+    const notesColumnWidth = contentWidth - todoColumnWidth - 24;
+    const journalLines: SkeletonList = [];
+    for (let y = 434; y <= 1156; y += 38) {
+      journalLines.push({
+        type: 'line',
+        x: notesColumnX,
+        y,
+        width: notesColumnWidth,
+        height: 0,
+        points: linePoints(notesColumnWidth, 0),
+        strokeColor: '#e2e8f0',
+        strokeWidth: 0.65,
+        roughness: 0,
+      });
+    }
+
+    skeletons = [
+      {
+        type: 'rectangle',
+        x: sheetX,
+        y: sheetY,
+        width: sheetWidth,
+        height: sheetHeight,
+        backgroundColor: '#fffdf8',
+        strokeColor: '#cbd5e1',
+        fillStyle: 'solid',
+        strokeWidth: 0.75,
+        roughness: 0,
+      },
+      {
+        type: 'text',
+        x: contentX,
+        y: sheetY + 28,
+        text: title,
+        fontSize: 28,
+        fontFamily: FONT_FAMILY.Helvetica,
+        strokeColor: '#0f172a',
+      },
+      {
+        type: 'text',
+        x: contentX,
+        y: sheetY + 68,
+        text: readableDate,
+        fontSize: 15,
+        fontFamily: FONT_FAMILY.Helvetica,
+        strokeColor: '#64748b',
+      },
+      {
+        type: 'line',
+        x: contentX,
+        y: sheetY + 100,
+        width: contentWidth,
+        height: 0,
+        points: linePoints(contentWidth, 0),
+        strokeColor: '#cbd5e1',
+        strokeWidth: 0.9,
+        roughness: 0,
+      },
+      {
+        type: 'rectangle',
+        x: contentX,
+        y: 162,
+        width: 432,
+        height: 182,
+        backgroundColor: '#f8fafc',
+        strokeColor: '#cbd5e1',
+        fillStyle: 'solid',
+        strokeWidth: 0.8,
+        roughness: 0,
+      },
+      {
+        type: 'text',
+        x: contentX + 16,
+        y: 178,
+        text: 'FOCUS & INTENTIONS',
+        fontSize: 14,
+        fontFamily: FONT_FAMILY.Helvetica,
+        strokeColor: '#4f46e5',
+      },
+      {
+        type: 'rectangle',
+        x: contentX + 456,
+        y: 162,
+        width: 432,
+        height: 182,
+        backgroundColor: '#fefce8',
+        strokeColor: '#fde68a',
+        fillStyle: 'solid',
+        strokeWidth: 0.8,
+        roughness: 0,
+      },
+      {
+        type: 'text',
+        x: contentX + 472,
+        y: 178,
+        text: 'GRATITUDE & HIGHLIGHTS',
+        fontSize: 14,
+        fontFamily: FONT_FAMILY.Helvetica,
+        strokeColor: '#b45309',
+      },
+      {
+        type: 'rectangle',
+        x: todoColumnX,
+        y: 364,
+        width: todoColumnWidth,
+        height: 804,
+        backgroundColor: '#f8fafc',
+        strokeColor: '#cbd5e1',
+        fillStyle: 'solid',
+        strokeWidth: 0.8,
+        roughness: 0,
+      },
+      {
+        type: 'text',
+        x: todoColumnX + 18,
+        y: 380,
+        text: 'TO-DO LIST',
+        fontSize: 14,
+        fontFamily: FONT_FAMILY.Helvetica,
+        strokeColor: '#0f172a',
+      },
+      ...todoItems,
+      {
+        type: 'text',
+        x: notesColumnX,
+        y: 380,
+        text: 'THOUGHTS & REFLECTIONS',
+        fontSize: 14,
+        fontFamily: FONT_FAMILY.Helvetica,
+        strokeColor: '#475569',
+      },
+      ...journalLines,
+      {
+        type: 'rectangle',
+        x: contentX,
+        y: 1192,
+        width: contentWidth,
+        height: 152,
+        backgroundColor: '#f0fdf4',
+        strokeColor: '#bbf7d0',
+        fillStyle: 'solid',
+        strokeWidth: 0.8,
+        roughness: 0,
+      },
+      {
+        type: 'text',
+        x: contentX + 16,
+        y: 1208,
+        text: "TODAY'S WIN & TOMORROW'S PRIORITY",
+        fontSize: 14,
+        fontFamily: FONT_FAMILY.Helvetica,
+        strokeColor: '#15803d',
       },
     ];
   } else if (templateId === 'cornell') {
@@ -195,6 +411,7 @@ export function createNoteJsonFromTemplate(
         y: 170,
         text: 'CUES & QUESTIONS',
         fontSize: 16,
+        fontFamily: FONT_FAMILY.Helvetica,
         strokeColor: '#475569',
       },
       {
@@ -214,6 +431,7 @@ export function createNoteJsonFromTemplate(
         y: 170,
         text: 'MAIN NOTES & DIAGRAMS',
         fontSize: 16,
+        fontFamily: FONT_FAMILY.Helvetica,
         strokeColor: '#475569',
       },
       {
@@ -233,6 +451,7 @@ export function createNoteJsonFromTemplate(
         y: 646,
         text: 'KEY TAKEAWAYS & SUMMARY',
         fontSize: 16,
+        fontFamily: FONT_FAMILY.Helvetica,
         strokeColor: '#475569',
       },
     ];
@@ -244,6 +463,7 @@ export function createNoteJsonFromTemplate(
         y: 60,
         text: title,
         fontSize: 28,
+        fontFamily: FONT_FAMILY.Helvetica,
         strokeColor: '#0f172a',
       },
       {
@@ -430,6 +650,7 @@ export function createNoteJsonFromTemplate(
         y: 50,
         text: `${title} — Weekly Overview`,
         fontSize: 26,
+        fontFamily: FONT_FAMILY.Helvetica,
         strokeColor: '#0f172a',
       },
       ...days.flatMap((day, idx) => {
@@ -461,9 +682,15 @@ export function createNoteJsonFromTemplate(
     ];
   }
 
-  const elements = convertToExcalidrawElements(skeletons).map((el) =>
-    newElementWith(el, { locked: true })
-  );
+  const elements = convertToExcalidrawElements(skeletons).map((el) => {
+    if (el.type === 'text' && !el.containerId) {
+      return newElementWith(el, {
+        locked: true,
+        width: Math.ceil(el.width * 1.35 + 48),
+      });
+    }
+    return newElementWith(el, { locked: true });
+  });
   const json = serializeAsJSON(elements, { viewBackgroundColor: '#ffffff' }, {}, 'local');
   return { json, elementsCount: elements.length };
 }

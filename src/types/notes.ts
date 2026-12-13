@@ -17,6 +17,7 @@ export interface WorkspaceItem {
 export type NoteTemplateId =
   | 'blank'
   | 'notebook_paper'
+  | 'journal'
   | 'cornell'
   | 'architecture'
   | 'mindmap'

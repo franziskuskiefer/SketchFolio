@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { BookOpen, FilePenLine, X, AlertTriangle, Check, FolderInput } from 'lucide-react';
 import type { ItemKind, NoteTemplateId, WorkspaceItem } from '../types/notes';
-import { NOTEBOOK_COLORS, NOTE_TEMPLATES } from '../utils/noteTemplates';
+import {
+  NOTEBOOK_COLORS,
+  NOTE_TEMPLATES,
+  getCurrentDateNoteName,
+} from '../utils/noteTemplates';
 
 interface BaseModalProps {
   onClose: () => void;
@@ -76,9 +80,24 @@ export const CreateItemModal: React.FC<CreateItemModalProps> = ({
 }) => {
   const [kind, setKind] = useState<ItemKind>(initialKind);
   const [name, setName] = useState('');
+  const [autoFilledDateName, setAutoFilledDateName] = useState<string | null>(null);
   const [parentId, setParentId] = useState(initialParentId);
   const [color, setColor] = useState(NOTEBOOK_COLORS[0].hex);
   const [templateId, setTemplateId] = useState<NoteTemplateId>('blank');
+
+  const handleSelectTemplate = (nextTemplate: NoteTemplateId) => {
+    setTemplateId(nextTemplate);
+    if (nextTemplate === 'journal') {
+      const todayName = getCurrentDateNoteName();
+      if (!name.trim() || name === autoFilledDateName) {
+        setName(todayName);
+        setAutoFilledDateName(todayName);
+      }
+    } else if (autoFilledDateName && name === autoFilledDateName) {
+      setName('');
+      setAutoFilledDateName(null);
+    }
+  };
 
   const containers = Object.values(items)
     .filter((item) => item.kind === 'notebook')
@@ -99,7 +118,12 @@ export const CreateItemModal: React.FC<CreateItemModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const fallbackName = kind === 'notebook' ? 'New Notebook' : 'Untitled Note';
+    const fallbackName =
+      kind === 'notebook'
+        ? 'New Notebook'
+        : templateId === 'journal'
+          ? getCurrentDateNoteName()
+          : 'Untitled Note';
     await onCreate({
       kind,
       name: name.trim() || fallbackName,
@@ -219,7 +243,7 @@ export const CreateItemModal: React.FC<CreateItemModalProps> = ({
                   <button
                     key={tpl.id}
                     type="button"
-                    onClick={() => setTemplateId(tpl.id)}
+                    onClick={() => handleSelectTemplate(tpl.id)}
                     className={`rounded-lg border p-2.5 text-left transition-colors ${
                       selected
                         ? 'border-indigo-600 bg-indigo-50/70 dark:border-indigo-500 dark:bg-indigo-950/40'
