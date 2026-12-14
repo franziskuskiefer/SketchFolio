@@ -17,8 +17,32 @@ import type {
   ExcalidrawImperativeAPI,
 } from '@excalidraw/excalidraw/types';
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
-import { Check, Download, Palette, PanelLeftClose, PenTool, RefreshCw, RotateCcw, Save } from 'lucide-react';
+import {
+  Check,
+  Download,
+  FilePlus2,
+  Lock,
+  Palette,
+  PanelLeftClose,
+  PenTool,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Unlock,
+} from 'lucide-react';
 import type { PendingNoteDraft, WorkspaceItem } from '../types/notes';
+import {
+  createRuledPageElements,
+  detectLegalPadColorFromScene,
+  getElementBottomY,
+  getPreferredLegalPadColor,
+  isLightNonWhitePaperColor,
+  isTemplateOrPageElement,
+  loadSavedLibraryItems,
+  rememberLegalPadColorFromScene,
+  saveLibraryItems,
+  toggleTemplateElementsLock,
+} from '../utils/noteTemplates';
 
 export type NoteSaveStatus = 'idle' | 'pending' | 'saving' | 'saved' | 'error';
 
@@ -41,6 +65,24 @@ function clampPenWidth(value: number): number {
 
 function formatPenWidth(value: number): string {
   return value.toFixed(2).replace(/\.?0+$/, '');
+}
+
+type PageLockState = 'none' | 'locked' | 'unlocked';
+
+function computePageLockState(elements: readonly ExcalidrawElement[]): PageLockState {
+  let hasTemplate = false;
+  let hasUnlocked = false;
+  for (const el of elements) {
+    if (el.isDeleted) continue;
+    if (isTemplateOrPageElement(el)) {
+      hasTemplate = true;
+      if (!el.locked) {
+        hasUnlocked = true;
+      }
+    }
+  }
+  if (!hasTemplate) return 'none';
+  return hasUnlocked ? 'unlocked' : 'locked';
 }
 
 interface ExcalidrawWorkspaceProps {
@@ -104,7 +146,13 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   });
 
   const [stylePanelHidden, setStylePanelHidden] = useState<boolean>(false);
+  const [stylePanelPinned, setStylePanelPinned] = useState<boolean>(false);
   const [hasDesktopStylePanel, setHasDesktopStylePanel] = useState<boolean>(false);
+  const [pageLockState, setPageLockState] = useState<PageLockState>('none');
+
+  const pageLockStateRef = useRef<PageLockState>(pageLockState);
+  pageLockStateRef.current = pageLockState;
+  const previousToolBeforeUnlockRef = useRef<AppState['activeTool']['type'] | null>(null);
 
   const penWidthRef = useRef(penWidth);
   penWidthRef.current = penWidth;
@@ -117,6 +165,9 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
   const stylePanelHiddenRef = useRef(stylePanelHidden);
   stylePanelHiddenRef.current = stylePanelHidden;
+
+  const stylePanelPinnedRef = useRef(stylePanelPinned);
+  stylePanelPinnedRef.current = stylePanelPinned;
 
   const canvasWrapperRef = useRef<HTMLDivElement | null>(null);
   const activePenPointersRef = useRef<Set<number>>(new Set());
@@ -227,6 +278,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         if (
           e.target instanceof HTMLCanvasElement &&
           autoHideStylePanelRef.current &&
+          !stylePanelPinnedRef.current &&
           !stylePanelHiddenRef.current
         ) {
           stylePanelHiddenRef.current = true;
@@ -369,6 +421,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const sourceJson = draft?.serializedJson ?? rawJson;
 
   const initialData = useMemo(() => {
+    const libraryItems = loadSavedLibraryItems();
     try {
       const parsed = JSON.parse(sourceJson);
       const restored = restore(
@@ -380,6 +433,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         null,
         null
       );
+      rememberLegalPadColorFromScene(restored.elements, restored.appState);
       return {
         elements: restored.elements,
         appState: {
@@ -388,6 +442,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           theme,
         },
         files: restored.files,
+        libraryItems,
       };
     } catch {
       return {
@@ -398,11 +453,19 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           theme,
         },
         files: {},
+        libraryItems,
       };
     }
     // Re-compute only when switching notes or explicitly discarding edits
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note.id, discardVersion]);
+
+  useEffect(() => {
+    const nextState = computePageLockState(initialData.elements);
+    pageLockStateRef.current = nextState;
+    setPageLockState(nextState);
+    previousToolBeforeUnlockRef.current = null;
+  }, [initialData]);
 
   const driveSceneVersion = useMemo(() => {
     try {
@@ -473,6 +536,133 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     setPenMenuOpen(false);
   }, []);
 
+  const handleAppendPage = useCallback(() => {
+    const api = excalidrawAPIRef.current;
+    if (!api) return;
+
+    const allElements = api.getSceneElementsIncludingDeleted();
+    const activeElements = allElements.filter((el) => !el.isDeleted);
+    const appState = api.getAppState();
+    const zoom = appState.zoom?.value || 1;
+
+    let sheetX = 60;
+    let sheetWidth = 960;
+    let sheetHeight = 1240;
+    let sheetStrokeColor: string | undefined;
+    let ruledLineColor: string | undefined;
+    let maxBottom = 0;
+
+    for (const el of activeElements) {
+      const bottom = getElementBottomY(el);
+      if (bottom > maxBottom) {
+        maxBottom = bottom;
+      }
+      if (el.type === 'rectangle' && el.width >= 500 && el.height >= 600) {
+        sheetX = el.x;
+        sheetWidth = el.width;
+        sheetHeight = el.height;
+        if (el.strokeColor && el.strokeColor !== 'transparent') {
+          sheetStrokeColor = el.strokeColor;
+        }
+      } else if (
+        el.type === 'line' &&
+        el.height === 0 &&
+        el.width >= 400 &&
+        el.strokeColor &&
+        el.strokeColor !== '#94a3b8'
+      ) {
+        ruledLineColor = el.strokeColor;
+      }
+    }
+
+    const detectedPageColor =
+      rememberLegalPadColorFromScene(activeElements, appState) ??
+      detectLegalPadColorFromScene(activeElements, appState);
+    const pageBackgroundColor =
+      detectedPageColor && isLightNonWhitePaperColor(detectedPageColor)
+        ? detectedPageColor
+        : getPreferredLegalPadColor();
+
+    const hasMarginSheet = activeElements.some(
+      (el) => el.type === 'line' && el.strokeColor === '#fca5a5'
+    );
+    const shouldLockNewPage = pageLockStateRef.current !== 'unlocked';
+    const nextY = activeElements.length > 0 ? Math.ceil(maxBottom + 64) : 40;
+    const newPageElements = createRuledPageElements({
+      x: sheetX,
+      y: nextY,
+      width: sheetWidth,
+      height: sheetHeight,
+      backgroundColor: pageBackgroundColor,
+      strokeColor: sheetStrokeColor,
+      ruledLineColor,
+      includeMargin: hasMarginSheet,
+      locked: shouldLockNewPage,
+    });
+
+    const pageLeftScreen = (sheetX + appState.scrollX) * zoom;
+    const pageRightScreen = (sheetX + sheetWidth + appState.scrollX) * zoom;
+    const needsHorizontalAlign = pageRightScreen < 80 || pageLeftScreen > appState.width - 80;
+
+    const nextScrollX = needsHorizontalAlign
+      ? appState.width / zoom > sheetWidth
+        ? (appState.width / zoom - sheetWidth) / 2 - sheetX
+        : 48 / zoom - sheetX
+      : appState.scrollX;
+
+    const nextElements = [...allElements, ...newPageElements];
+    const nextLockState = computePageLockState(nextElements);
+    pageLockStateRef.current = nextLockState;
+    setPageLockState(nextLockState);
+
+    api.updateScene({
+      elements: nextElements,
+      appState: {
+        scrollX: nextScrollX,
+        scrollY: 48 / zoom - nextY,
+      },
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    });
+  }, []);
+
+  const handleTogglePagesLock = useCallback(() => {
+    const api = excalidrawAPIRef.current;
+    if (!api) return;
+
+    const allElements = api.getSceneElementsIncludingDeleted();
+    const currentState = computePageLockState(allElements);
+    if (currentState === 'none') return;
+
+    const shouldLock = currentState === 'unlocked';
+    const updatedElements = toggleTemplateElementsLock(allElements, shouldLock);
+    const nextState: PageLockState = shouldLock ? 'locked' : 'unlocked';
+    pageLockStateRef.current = nextState;
+    setPageLockState(nextState);
+
+    if (shouldLock) {
+      api.updateScene({
+        elements: updatedElements,
+        appState: { selectedElementIds: {} },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      const prevTool = previousToolBeforeUnlockRef.current;
+      previousToolBeforeUnlockRef.current = null;
+      if (prevTool && prevTool !== 'selection' && prevTool !== 'custom') {
+        api.setActiveTool({ type: prevTool });
+      }
+    } else {
+      const currentTool = api.getAppState().activeTool.type;
+      if (currentTool !== 'selection') {
+        previousToolBeforeUnlockRef.current = currentTool;
+      }
+      api.updateScene({
+        elements: updatedElements,
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      api.setActiveTool({ type: 'selection' });
+    }
+  }, []);
+
   const flushDraftSnapshot = useCallback(
     (
       targetNoteId: string,
@@ -485,6 +675,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         clearTimeout(draftSyncTimerRef.current);
         draftSyncTimerRef.current = null;
       }
+      rememberLegalPadColorFromScene(elements, appState);
       lastReportedVersionRef.current = version;
       const activeElements = elements.filter((el) => !el.isDeleted);
       const serializedJson = serializeAsJSON(elements, appState, files, 'local');
@@ -511,6 +702,14 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         penWidthRef.current = externalWidth;
         queueMicrotask(() => {
           setPenWidth(externalWidth);
+        });
+      }
+
+      const nextLockState = computePageLockState(elements);
+      if (nextLockState !== pageLockStateRef.current) {
+        pageLockStateRef.current = nextLockState;
+        queueMicrotask(() => {
+          setPageLockState(nextLockState);
         });
       }
 
@@ -699,6 +898,46 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={handleAppendPage}
+            title="Append a ruled lined page below your notes (also available in Excalidraw Library)"
+            className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <FilePlus2 className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            <span>+ Page</span>
+          </button>
+
+          {pageLockState !== 'none' && (
+            <button
+              type="button"
+              onClick={handleTogglePagesLock}
+              aria-pressed={pageLockState === 'unlocked'}
+              title={
+                pageLockState === 'unlocked'
+                  ? 'Pages and template elements are unlocked for dragging — tap to lock them back down'
+                  : 'Unlock pages and template elements so you can tap and drag them'
+              }
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                pageLockState === 'unlocked'
+                  ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300'
+                  : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              {pageLockState === 'unlocked' ? (
+                <>
+                  <Unlock className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Lock pages</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+                  <span className="hidden sm:inline">Unlock pages</span>
+                </>
+              )}
+            </button>
+          )}
+
           <div className="relative">
             <button
               type="button"
@@ -819,7 +1058,17 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                     role="switch"
                     aria-checked={autoHideStylePanel}
                     aria-label="Toggle auto-hide left panel when writing with pen"
-                    onClick={() => setAutoHideStylePanel((prev) => !prev)}
+                    onClick={() => {
+                      const next = !autoHideStylePanel;
+                      autoHideStylePanelRef.current = next;
+                      setAutoHideStylePanel(next);
+                      stylePanelPinnedRef.current = false;
+                      setStylePanelPinned(false);
+                      if (!next) {
+                        stylePanelHiddenRef.current = false;
+                        setStylePanelHidden(false);
+                      }
+                    }}
                     className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
                       autoHideStylePanel
                         ? 'bg-indigo-600'
@@ -849,11 +1098,23 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           {hasDesktopStylePanel && (
             <button
               type="button"
-              onClick={() => setStylePanelHidden((prev) => !prev)}
+              onClick={() => {
+                if (stylePanelHidden) {
+                  stylePanelPinnedRef.current = true;
+                  setStylePanelPinned(true);
+                  stylePanelHiddenRef.current = false;
+                  setStylePanelHidden(false);
+                } else {
+                  stylePanelPinnedRef.current = false;
+                  setStylePanelPinned(false);
+                  stylePanelHiddenRef.current = true;
+                  setStylePanelHidden(true);
+                }
+              }}
               aria-pressed={!stylePanelHidden}
               title={
                 stylePanelHidden
-                  ? 'Show Excalidraw left style panel'
+                  ? 'Keep Excalidraw left style panel visible while writing'
                   : 'Hide Excalidraw left style panel'
               }
               className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
@@ -952,8 +1213,13 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         {hasDesktopStylePanel && stylePanelHidden && (
           <button
             type="button"
-            onClick={() => setStylePanelHidden(false)}
-            title="Show Excalidraw style panel"
+            onClick={() => {
+              stylePanelPinnedRef.current = false;
+              setStylePanelPinned(false);
+              stylePanelHiddenRef.current = false;
+              setStylePanelHidden(false);
+            }}
+            title="Peek style panel (auto-hides again when writing)"
             aria-label="Show Excalidraw style panel"
             className="absolute left-4 top-[68px] z-[4] flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200/90 bg-white/95 text-slate-700 shadow-xs backdrop-blur-xs transition-colors hover:bg-slate-50 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200 dark:hover:bg-slate-800"
           >
@@ -968,6 +1234,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           theme={theme}
           name={note.displayName}
           onChange={handleCanvasChange}
+          onLibraryChange={saveLibraryItems}
           UIOptions={uiOptions}
         >
           {excalidrawChildren}

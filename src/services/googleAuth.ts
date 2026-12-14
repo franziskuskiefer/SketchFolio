@@ -56,7 +56,6 @@ declare global {
 let cachedAccessToken: string | null = null;
 let tokenExpiresAt = 0;
 let gisLoadPromise: Promise<GoogleAccountsOAuth2> | null = null;
-let silentRestoreInFlight: Promise<{ user: GoogleUser; accessToken: string } | null> | null = null;
 
 export function getSavedUserHint(): GoogleUser | null {
   if (typeof window === 'undefined') return null;
@@ -159,6 +158,12 @@ function loadGoogleIdentityServices(): Promise<GoogleAccountsOAuth2> {
   return gisLoadPromise;
 }
 
+export function preloadGoogleIdentityServices(): void {
+  void loadGoogleIdentityServices().catch(() => {
+    // Ignore background script preload errors; user click will surface any issue
+  });
+}
+
 async function fetchDriveUserProfile(accessToken: string): Promise<GoogleUser> {
   try {
     const res = await fetch(
@@ -188,11 +193,11 @@ export const googleSignIn = async (): Promise<{
   user: GoogleUser;
   accessToken: string;
 }> => {
-  const oauth2 = await loadGoogleIdentityServices();
   const savedHint = getSavedUserHint();
+  const readyOauth2 = window.google?.accounts?.oauth2 ?? (await loadGoogleIdentityServices());
 
   const accessToken = await new Promise<string>((resolve, reject) => {
-    const client = oauth2.initTokenClient({
+    const client = readyOauth2.initTokenClient({
       client_id: GOOGLE_CLIENT_ID,
       scope: SCOPES.join(' '),
       ...(savedHint?.email ? { hint: savedHint.email } : {}),
@@ -247,78 +252,6 @@ export const googleSignIn = async (): Promise<{
   return { user, accessToken };
 };
 
-export const restoreGoogleSessionSilent = async (): Promise<{
-  user: GoogleUser;
-  accessToken: string;
-} | null> => {
-  const savedHint = getSavedUserHint();
-  if (!savedHint) return null;
-
-  if (silentRestoreInFlight) {
-    return silentRestoreInFlight;
-  }
-
-  silentRestoreInFlight = (async () => {
-    try {
-      const oauth2 = await loadGoogleIdentityServices();
-
-      const accessToken = await new Promise<string | null>((resolve) => {
-        let settled = false;
-        const finish = (token: string | null) => {
-          if (settled) return;
-          settled = true;
-          window.clearTimeout(timeoutId);
-          resolve(token);
-        };
-
-        const timeoutId = window.setTimeout(() => finish(null), 6000);
-
-        const client = oauth2.initTokenClient({
-          client_id: GOOGLE_CLIENT_ID,
-          scope: SCOPES.join(' '),
-          ...(savedHint.email ? { hint: savedHint.email } : {}),
-          callback: (response) => {
-            if (response.error || !response.access_token) {
-              finish(null);
-              return;
-            }
-            const expiresInMs = Math.max(60, response.expires_in ?? 3600) * 1000;
-            tokenExpiresAt = Date.now() + expiresInMs - 30_000;
-            finish(response.access_token);
-          },
-          error_callback: () => {
-            finish(null);
-          },
-        });
-
-        client.requestAccessToken({
-          prompt: 'none',
-          ...(savedHint.email ? { hint: savedHint.email } : {}),
-        });
-      });
-
-      if (!accessToken) {
-        return null;
-      }
-
-      cachedAccessToken = accessToken;
-      const profile = await fetchDriveUserProfile(accessToken);
-      const user: GoogleUser = {
-        email: profile.email ?? savedHint.email ?? null,
-        displayName: profile.displayName ?? savedHint.displayName ?? null,
-      };
-      saveUserHint(user);
-      return { user, accessToken };
-    } catch {
-      return null;
-    } finally {
-      silentRestoreInFlight = null;
-    }
-  })();
-
-  return silentRestoreInFlight;
-};
-
 export const getAccessToken = (): string | null => {
   if (!cachedAccessToken) return null;
   if (tokenExpiresAt > 0 && Date.now() > tokenExpiresAt) {
@@ -327,13 +260,6 @@ export const getAccessToken = (): string | null => {
     return null;
   }
   return cachedAccessToken;
-};
-
-export const ensureFreshAccessToken = async (): Promise<string | null> => {
-  const active = getAccessToken();
-  if (active) return active;
-  const restored = await restoreGoogleSessionSilent();
-  return restored?.accessToken ?? null;
 };
 
 export const invalidateAccessToken = (): void => {

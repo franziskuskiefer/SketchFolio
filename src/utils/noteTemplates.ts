@@ -4,6 +4,11 @@ import {
   newElementWith,
   serializeAsJSON,
 } from '@excalidraw/excalidraw';
+import type {
+  ExcalidrawElement,
+  NonDeletedExcalidrawElement,
+} from '@excalidraw/excalidraw/element/types';
+import type { LibraryItem, LibraryItems } from '@excalidraw/excalidraw/types';
 import type { NoteTemplateId } from '../types/notes';
 
 type SkeletonList = NonNullable<Parameters<typeof convertToExcalidrawElements>[0]>;
@@ -14,6 +19,14 @@ function linePoints(dx: number, dy: number): LinePoints {
     [0, 0],
     [dx, dy],
   ] as unknown as LinePoints;
+}
+
+export function createUniqueGroupId(prefix = 'sketchfolio-page'): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  return `${prefix}-${rand}`;
 }
 
 export interface NoteTemplateMeta {
@@ -682,15 +695,393 @@ export function createNoteJsonFromTemplate(
     ];
   }
 
+  const templateGroupId = createUniqueGroupId('sketchfolio-template');
   const elements = convertToExcalidrawElements(skeletons).map((el) => {
+    const existingCustomData = (el.customData ?? {}) as Record<string, unknown>;
     if (el.type === 'text' && !el.containerId) {
       return newElementWith(el, {
         locked: true,
+        groupIds: [templateGroupId],
+        customData: { ...existingCustomData, sketchfolioTemplate: true },
         width: Math.ceil(el.width * 1.35 + 48),
       });
     }
-    return newElementWith(el, { locked: true });
+    return newElementWith(el, {
+      locked: true,
+      groupIds: [templateGroupId],
+      customData: { ...existingCustomData, sketchfolioTemplate: true },
+    });
   });
   const json = serializeAsJSON(elements, { viewBackgroundColor: '#ffffff' }, {}, 'local');
   return { json, elementsCount: elements.length };
 }
+
+export const DEFAULT_LEGAL_PAD_COLOR = '#fff9db';
+const LEGAL_PAD_COLOR_STORAGE_KEY = 'sketchfolio_legal_pad_color';
+
+export function isLightNonWhitePaperColor(color?: string | null): color is string {
+  if (!color || typeof color !== 'string') return false;
+  const trimmed = color.trim().toLowerCase();
+  if (
+    !trimmed ||
+    trimmed === 'transparent' ||
+    trimmed === '#fff' ||
+    trimmed === '#ffffff' ||
+    trimmed === 'white'
+  ) {
+    return false;
+  }
+
+  let hex = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+  if (hex.length === 3 || hex.length === 4) {
+    hex = hex
+      .slice(0, 3)
+      .split('')
+      .map((ch) => ch + ch)
+      .join('');
+  } else if (hex.length === 8) {
+    hex = hex.slice(0, 6);
+  }
+  if (!/^[0-9a-f]{6}$/.test(hex)) return false;
+
+  const r = Number.parseInt(hex.slice(0, 2), 16);
+  const g = Number.parseInt(hex.slice(2, 4), 16);
+  const b = Number.parseInt(hex.slice(4, 6), 16);
+  const luminance = r * 0.299 + g * 0.587 + b * 0.114;
+  return luminance >= 170;
+}
+
+export function detectLegalPadColorFromScene(
+  elements: readonly ExcalidrawElement[],
+  appState?: { viewBackgroundColor?: string | null }
+): string | null {
+  for (const el of elements) {
+    if (el.isDeleted) continue;
+    if (
+      el.type === 'rectangle' &&
+      el.width >= 500 &&
+      el.height >= 600 &&
+      isLightNonWhitePaperColor(el.backgroundColor)
+    ) {
+      return el.backgroundColor;
+    }
+  }
+
+  if (isLightNonWhitePaperColor(appState?.viewBackgroundColor)) {
+    return appState.viewBackgroundColor;
+  }
+
+  return null;
+}
+
+export function getPreferredLegalPadColor(): string {
+  if (typeof window === 'undefined') return DEFAULT_LEGAL_PAD_COLOR;
+  try {
+    const saved = window.localStorage.getItem(LEGAL_PAD_COLOR_STORAGE_KEY);
+    if (isLightNonWhitePaperColor(saved)) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return DEFAULT_LEGAL_PAD_COLOR;
+}
+
+export function rememberLegalPadColorFromScene(
+  elements: readonly ExcalidrawElement[],
+  appState?: { viewBackgroundColor?: string | null }
+): string | null {
+  const detected = detectLegalPadColorFromScene(elements, appState);
+  if (!detected || typeof window === 'undefined') return detected;
+  try {
+    window.localStorage.setItem(LEGAL_PAD_COLOR_STORAGE_KEY, detected);
+  } catch {
+    // Ignore storage errors
+  }
+  return detected;
+}
+
+export interface RuledPageOptions {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  backgroundColor?: string;
+  strokeColor?: string;
+  ruledLineColor?: string;
+  includeMargin?: boolean;
+  locked?: boolean;
+  groupId?: string;
+}
+
+export function createRuledPageElements(
+  options: RuledPageOptions = {}
+): NonDeletedExcalidrawElement[] {
+  const sheetX = options.x ?? 60;
+  const sheetY = options.y ?? 40;
+  const sheetWidth = options.width ?? 960;
+  const sheetHeight = options.height ?? 1240;
+  const backgroundColor = options.backgroundColor ?? DEFAULT_LEGAL_PAD_COLOR;
+  const isPureWhite = backgroundColor.trim().toLowerCase() === '#ffffff';
+  const strokeColor = options.strokeColor ?? '#cbd5e1';
+  const ruledLineColor = options.ruledLineColor ?? (isPureWhite ? '#dbeafe' : '#93c5fd');
+  const ruledLineWidth = isPureWhite ? 0.6 : 0.55;
+  const includeMargin = options.includeMargin ?? false;
+  const locked = options.locked ?? false;
+  const groupId = options.groupId ?? createUniqueGroupId('sketchfolio-page');
+
+  const headerBottomY = sheetY + 88;
+  const lineSpacing = 36;
+
+  const ruledLines: SkeletonList = [];
+  for (let y = headerBottomY + lineSpacing; y <= sheetY + sheetHeight - 36; y += lineSpacing) {
+    ruledLines.push({
+      type: 'line',
+      x: sheetX,
+      y,
+      width: sheetWidth,
+      height: 0,
+      points: linePoints(sheetWidth, 0),
+      strokeColor: ruledLineColor,
+      strokeWidth: ruledLineWidth,
+      roughness: 0,
+    });
+  }
+
+  const marginAndHoles: SkeletonList = includeMargin
+    ? [
+        {
+          type: 'line',
+          x: sheetX + 88,
+          y: sheetY,
+          width: 0,
+          height: sheetHeight,
+          points: linePoints(0, sheetHeight),
+          strokeColor: '#fca5a5',
+          strokeWidth: 0.85,
+          roughness: 0,
+        },
+        ...[180, 600, 1020].map((offsetY) => ({
+          type: 'ellipse' as const,
+          x: sheetX + 26,
+          y: sheetY + offsetY,
+          width: 22,
+          height: 22,
+          strokeColor: '#cbd5e1',
+          backgroundColor: '#f1f5f9',
+          fillStyle: 'solid' as const,
+          strokeWidth: 0.75,
+          roughness: 0,
+        })),
+      ]
+    : [];
+
+  const skeletons: SkeletonList = [
+    {
+      type: 'rectangle',
+      x: sheetX,
+      y: sheetY,
+      width: sheetWidth,
+      height: sheetHeight,
+      backgroundColor,
+      strokeColor,
+      fillStyle: 'solid',
+      strokeWidth: 0.75,
+      roughness: 0,
+    },
+    ...ruledLines,
+    {
+      type: 'line',
+      x: sheetX,
+      y: headerBottomY,
+      width: sheetWidth,
+      height: 0,
+      points: linePoints(sheetWidth, 0),
+      strokeColor: '#94a3b8',
+      strokeWidth: 0.9,
+      roughness: 0,
+    },
+    ...marginAndHoles,
+  ];
+
+  return convertToExcalidrawElements(skeletons).map((el) => {
+    const existingCustomData = (el.customData ?? {}) as Record<string, unknown>;
+    return newElementWith(el, {
+      locked,
+      groupIds: [groupId],
+      customData: { ...existingCustomData, sketchfolioTemplate: true },
+    });
+  }) as NonDeletedExcalidrawElement[];
+}
+
+export function isTemplateOrPageElement(el: ExcalidrawElement): boolean {
+  if (el.locked) return true;
+  const customData = el.customData as { sketchfolioTemplate?: unknown } | undefined;
+  if (customData?.sketchfolioTemplate === true) return true;
+  return Boolean(el.groupIds?.some((gid) => gid.startsWith('sketchfolio-')));
+}
+
+export function toggleTemplateElementsLock(
+  elements: readonly ExcalidrawElement[],
+  shouldLock: boolean
+): ExcalidrawElement[] {
+  if (shouldLock) {
+    return elements.map((el) => {
+      if (el.isDeleted || !isTemplateOrPageElement(el)) return el;
+      const existingCustomData = (el.customData ?? {}) as Record<string, unknown>;
+      return newElementWith(el, {
+        locked: true,
+        customData: { ...existingCustomData, sketchfolioTemplate: true },
+      });
+    });
+  }
+
+  // When unlocking, ensure any legacy ungrouped template/page elements are grouped cleanly per page
+  const ungroupedSheets: Array<{
+    rect: ExcalidrawElement;
+    groupId: string;
+  }> = [];
+
+  for (const el of elements) {
+    if (
+      !el.isDeleted &&
+      isTemplateOrPageElement(el) &&
+      (!el.groupIds || el.groupIds.length === 0) &&
+      el.type === 'rectangle' &&
+      el.width >= 500 &&
+      el.height >= 600
+    ) {
+      ungroupedSheets.push({
+        rect: el,
+        groupId: createUniqueGroupId('sketchfolio-page'),
+      });
+    }
+  }
+
+  let fallbackTemplateGroupId: string | null = null;
+
+  return elements.map((el) => {
+    if (el.isDeleted || !isTemplateOrPageElement(el)) return el;
+
+    const existingCustomData = (el.customData ?? {}) as Record<string, unknown>;
+    let nextGroupIds = el.groupIds;
+
+    if (!nextGroupIds || nextGroupIds.length === 0) {
+      const centerX = el.x + (el.width ?? 0) / 2;
+      const centerY = el.y + (el.height ?? 0) / 2;
+      const matchingSheet = ungroupedSheets.find(({ rect }) => {
+        const minX = rect.x - 16;
+        const maxX = rect.x + rect.width + 16;
+        const minY = rect.y - 16;
+        const maxY = rect.y + rect.height + 16;
+        return (
+          (centerX >= minX && centerX <= maxX && centerY >= minY && centerY <= maxY) ||
+          (el.x >= minX && el.x <= maxX && el.y >= minY && el.y <= maxY)
+        );
+      });
+
+      if (matchingSheet) {
+        nextGroupIds = [matchingSheet.groupId];
+      } else {
+        if (!fallbackTemplateGroupId) {
+          fallbackTemplateGroupId = createUniqueGroupId('sketchfolio-template');
+        }
+        nextGroupIds = [fallbackTemplateGroupId];
+      }
+    }
+
+    return newElementWith(el, {
+      locked: false,
+      groupIds: nextGroupIds,
+      customData: { ...existingCustomData, sketchfolioTemplate: true },
+    });
+  });
+}
+
+export function getElementBottomY(el: ExcalidrawElement): number {
+  if ('points' in el && Array.isArray(el.points) && el.points.length > 0) {
+    let maxDy = 0;
+    for (const pt of el.points) {
+      if (pt[1] > maxDy) maxDy = pt[1];
+    }
+    return el.y + Math.max(el.height ?? 0, maxDy);
+  }
+  return el.y + (el.height ?? 0);
+}
+
+const LIBRARY_STORAGE_KEY = 'sketchfolio_excalidraw_library';
+const LIBRARY_SEEDED_KEY = 'sketchfolio_library_seeded_v3';
+
+export function getBuiltinLibraryItems(pageColor?: string): LibraryItem[] {
+  const backgroundColor = pageColor ?? getPreferredLegalPadColor();
+  return [
+    {
+      id: 'sketchfolio-lined-page-v1',
+      status: 'unpublished',
+      name: 'Lined Note Page',
+      created: 1734000000001,
+      elements: createRuledPageElements({
+        x: 0,
+        y: 0,
+        backgroundColor,
+        includeMargin: false,
+        locked: false,
+        groupId: 'sketchfolio-lined-page-group',
+      }),
+    },
+    {
+      id: 'sketchfolio-margin-page-v1',
+      status: 'unpublished',
+      name: 'Notebook Margin Page',
+      created: 1734000000002,
+      elements: createRuledPageElements({
+        x: 0,
+        y: 0,
+        backgroundColor,
+        includeMargin: true,
+        locked: false,
+        groupId: 'sketchfolio-margin-page-group',
+      }),
+    },
+  ];
+}
+
+export function loadSavedLibraryItems(): LibraryItems {
+  const builtins = getBuiltinLibraryItems();
+  if (typeof window === 'undefined') return builtins;
+
+  try {
+    const raw = window.localStorage.getItem(LIBRARY_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as LibraryItem[]) : [];
+    const existing = Array.isArray(parsed) ? parsed : [];
+    const alreadySeeded = window.localStorage.getItem(LIBRARY_SEEDED_KEY) === '1';
+
+    if (!alreadySeeded) {
+      const builtinById = new Map(builtins.map((item) => [item.id, item]));
+      const updated = existing.map((item) => builtinById.get(item.id) ?? item);
+      const existingIds = new Set(updated.map((item) => item.id));
+      const merged = [
+        ...updated,
+        ...builtins.filter((item) => !existingIds.has(item.id)),
+      ];
+      window.localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(merged));
+      window.localStorage.setItem(LIBRARY_SEEDED_KEY, '1');
+      return merged;
+    }
+
+    return existing;
+  } catch {
+    return builtins;
+  }
+}
+
+export function saveLibraryItems(items: LibraryItems): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(items));
+    window.localStorage.setItem(LIBRARY_SEEDED_KEY, '1');
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+

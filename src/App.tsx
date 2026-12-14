@@ -10,12 +10,12 @@ import {
 } from 'lucide-react';
 import {
   type GoogleUser,
-  ensureFreshAccessToken,
+  getAccessToken,
   getSavedUserHint,
   googleSignIn,
   invalidateAccessToken,
   logout,
-  restoreGoogleSessionSilent,
+  preloadGoogleIdentityServices,
 } from './services/googleAuth';
 import {
   DriveAuthError,
@@ -76,9 +76,6 @@ const SESSION_LOCATION_KEY = 'sketchfolio_active_view';
 export default function App() {
   const [user, setUser] = useState<GoogleUser | null>(() => getSavedUserHint());
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
-  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(() =>
-    Boolean(getSavedUserHint())
-  );
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -248,33 +245,8 @@ export default function App() {
   );
 
   useEffect(() => {
-    let cancelled = false;
-    if (!getSavedUserHint()) {
-      setIsRestoringSession(false);
-      return;
-    }
-
-    (async () => {
-      try {
-        const restored = await restoreGoogleSessionSilent();
-        if (cancelled) return;
-        if (restored) {
-          setUser(restored.user);
-          setNeedsAuth(false);
-          setAuthError(null);
-          await loadWorkspace(restored.accessToken, true);
-        }
-      } finally {
-        if (!cancelled) {
-          setIsRestoringSession(false);
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [loadWorkspace]);
+    preloadGoogleIdentityServices();
+  }, []);
 
   const handleLogin = async () => {
     setIsSigningIn(true);
@@ -305,7 +277,7 @@ export default function App() {
       if (inFlightSaveRef.current.has(noteId)) {
         return;
       }
-      const token = await ensureFreshAccessToken();
+      const token = getAccessToken();
       if (!token) {
         setNeedsAuth(true);
         setAuthError('Please sign in with Google to save your note to Google Drive.');
@@ -463,8 +435,8 @@ export default function App() {
     setSaveErrorByNote({});
   };
 
-  const requireFreshToken = useCallback(async (): Promise<string | null> => {
-    const token = await ensureFreshAccessToken();
+  const requireToken = useCallback((): string | null => {
+    const token = getAccessToken();
     if (!token) {
       setNeedsAuth(true);
       setAuthError('Please sign in with Google to access Google Drive.');
@@ -487,7 +459,7 @@ export default function App() {
       return;
     }
 
-    const token = await requireFreshToken();
+    const token = requireToken();
     if (!token) return;
 
     setActiveNoteId(noteId);
@@ -539,7 +511,7 @@ export default function App() {
     color?: string;
     templateId?: NoteTemplateId;
   }) => {
-    const token = await requireFreshToken();
+    const token = requireToken();
     if (!token) return;
 
     setIsMutating(true);
@@ -586,7 +558,7 @@ export default function App() {
     newName: string,
     newColor?: string
   ) => {
-    const token = await requireFreshToken();
+    const token = requireToken();
     if (!token) return;
 
     setIsMutating(true);
@@ -604,7 +576,7 @@ export default function App() {
   };
 
   const handleConfirmMove = async (item: WorkspaceItem, newParentId: string) => {
-    const token = await requireFreshToken();
+    const token = requireToken();
     if (!token) return;
 
     setIsMutating(true);
@@ -623,7 +595,7 @@ export default function App() {
 
   const handleConfirmDelete = async () => {
     if (modal.type !== 'confirmDelete') return;
-    const token = await requireFreshToken();
+    const token = requireToken();
     if (!token) return;
 
     const target = modal.item;
@@ -662,7 +634,7 @@ export default function App() {
 
   const handleConfirmDuplicate = async () => {
     if (modal.type !== 'confirmDuplicate') return;
-    const token = await requireFreshToken();
+    const token = requireToken();
     if (!token) return;
 
     const sourceNote = modal.note;
@@ -726,7 +698,7 @@ export default function App() {
 
   const handleConfirmImport = async () => {
     if (modal.type !== 'confirmImport') return;
-    const token = await requireFreshToken();
+    const token = requireToken();
     if (!token) return;
 
     setIsMutating(true);
@@ -772,22 +744,6 @@ export default function App() {
 
     return trail;
   }, [activeNoteId, selectedContainerId, items, rootFolderId]);
-
-  if (isRestoringSession) {
-    return (
-      <div className="fixed inset-0 flex items-center justify-center bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-        <div className="text-center">
-          <RefreshCw className="mx-auto h-6 w-6 animate-spin text-indigo-600" />
-          <p className="mt-3 text-sm font-medium text-slate-700 dark:text-slate-200">
-            Restoring your Google Drive session...
-          </p>
-          {user?.email && (
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{user.email}</p>
-          )}
-        </div>
-      </div>
-    );
-  }
 
   if (needsAuth) {
     return (
@@ -861,10 +817,8 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              void (async () => {
-                const token = await requireFreshToken();
-                if (token) await loadWorkspace(token);
-              })();
+              const token = requireToken();
+              if (token) void loadWorkspace(token);
             }}
             disabled={isSyncing}
             title="Refresh from Google Drive"
