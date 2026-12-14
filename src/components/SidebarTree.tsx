@@ -30,6 +30,8 @@ interface SidebarTreeProps {
   onDuplicateNote: (item: WorkspaceItem) => void;
   onRequestDelete: (item: WorkspaceItem) => void;
   onImportFiles: (files: FileList, parentId: string) => void;
+  isImporting?: boolean;
+  importProgressLabel?: string | null;
 }
 
 export const SidebarTree: React.FC<SidebarTreeProps> = ({
@@ -47,6 +49,8 @@ export const SidebarTree: React.FC<SidebarTreeProps> = ({
   onDuplicateNote,
   onRequestDelete,
   onImportFiles,
+  isImporting = false,
+  importProgressLabel = null,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
@@ -391,12 +395,22 @@ export const SidebarTree: React.FC<SidebarTreeProps> = ({
       </div>
 
       <div className="border-t border-slate-200 p-2.5 dark:border-slate-800">
-        <label className="flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 px-3 py-2 text-xs font-medium text-slate-600 transition-colors hover:border-indigo-500 hover:bg-indigo-50/40 hover:text-indigo-700 dark:border-slate-700 dark:text-slate-400 dark:hover:border-indigo-500 dark:hover:bg-indigo-950/30 dark:hover:text-indigo-300">
-          <Upload className="h-3.5 w-3.5" />
-          <span>Import .excalidraw file</span>
+        <label
+          className={`flex items-center justify-center gap-1.5 rounded-lg border border-dashed px-3 py-2 text-xs font-medium transition-colors ${
+            isImporting
+              ? 'cursor-wait border-indigo-400 bg-indigo-50/50 text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/30 dark:text-indigo-300'
+              : 'cursor-pointer border-slate-300 text-slate-600 hover:border-indigo-500 hover:bg-indigo-50/40 hover:text-indigo-700 dark:border-slate-700 dark:text-slate-400 dark:hover:border-indigo-500 dark:hover:bg-indigo-950/30 dark:hover:text-indigo-300'
+          }`}
+        >
+          <Upload className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate">
+            {isImporting ? (importProgressLabel || 'Preparing import...') : 'Import PDF, Image, or Note'}
+          </span>
           <input
             type="file"
-            accept=".excalidraw,.json"
+            accept=".excalidraw,.json,.pdf,image/*"
+            multiple
+            disabled={isImporting}
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {

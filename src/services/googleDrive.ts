@@ -54,7 +54,16 @@ async function driveFetch(url: string, token: string, init: RequestInit = {}): P
   });
 
   if (response.status === 401) {
-    throw new DriveAuthError();
+    let authDetail: string | undefined;
+    try {
+      const errData = await response.json();
+      if (errData?.error?.message) {
+        authDetail = `Google Drive session expired (${errData.error.message}). Please reconnect Drive.`;
+      }
+    } catch {
+      // Ignore parse failure on 401 body
+    }
+    throw new DriveAuthError(authDetail);
   }
 
   if (!response.ok) {
@@ -252,23 +261,80 @@ export async function createDriveNotebook(
   };
 }
 
+const MULTIPART_THRESHOLD_BYTES = Math.floor(3.5 * 1024 * 1024);
+
 function buildMultipartBody(metadata: Record<string, unknown>, contentJson: string) {
   const boundary = `sketchfolio_boundary_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  const delimiter = `\r\n--${boundary}\r\n`;
+  const firstPartHeader =
+    `--${boundary}\r\n` +
+    'Content-Type: application/json; charset=UTF-8\r\n\r\n';
+  const secondPartHeader =
+    `\r\n--${boundary}\r\n` +
+    'Content-Type: application/json; charset=UTF-8\r\n\r\n';
   const closeDelim = `\r\n--${boundary}--`;
-  const body =
-    delimiter +
-    'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-    JSON.stringify(metadata) +
-    delimiter +
-    'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-    contentJson +
-    closeDelim;
+
+  const body = new Blob(
+    [firstPartHeader, JSON.stringify(metadata), secondPartHeader, contentJson, closeDelim],
+    { type: `multipart/related; boundary=${boundary}` }
+  );
 
   return {
     boundary,
     body,
   };
+}
+
+async function uploadViaResumableSession(params: {
+  token: string;
+  url: string;
+  method: 'POST' | 'PATCH';
+  metadata: Record<string, unknown>;
+  contentBlob: Blob;
+}): Promise<RawDriveFile> {
+  const initRes = await driveFetch(params.url, params.token, {
+    method: params.method,
+    headers: {
+      'Content-Type': 'application/json; charset=UTF-8',
+      'X-Upload-Content-Type': NOTE_MIME,
+      'X-Upload-Content-Length': String(params.contentBlob.size),
+    },
+    body: JSON.stringify(params.metadata),
+  });
+
+  const sessionUri = initRes.headers.get('Location');
+  if (!sessionUri) {
+    throw new DriveApiError(
+      'Google Drive did not return a resumable upload URL for this large note.',
+      500
+    );
+  }
+
+  const uploadRes = await fetch(sessionUri, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': NOTE_MIME,
+    },
+    body: params.contentBlob,
+  });
+
+  if (uploadRes.status === 401) {
+    throw new DriveAuthError();
+  }
+
+  if (!uploadRes.ok) {
+    let message = `Google Drive upload failed (${uploadRes.status})`;
+    try {
+      const errData = await uploadRes.json();
+      if (errData?.error?.message) {
+        message = errData.error.message;
+      }
+    } catch {
+      // Ignore parse failure on error body
+    }
+    throw new DriveApiError(message, uploadRes.status);
+  }
+
+  return (await uploadRes.json()) as RawDriveFile;
 }
 
 export async function createDriveNote(
@@ -289,20 +355,34 @@ export async function createDriveNote(
     },
   };
 
-  const { boundary, body } = buildMultipartBody(metadata, contentJson);
-  const res = await driveFetch(
-    `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name,mimeType,parents,createdTime,modifiedTime,appProperties`,
-    token,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': `multipart/related; boundary=${boundary}`,
-      },
-      body,
-    }
-  );
+  const fields = 'id,name,mimeType,parents,createdTime,modifiedTime,appProperties';
+  const contentBlob = new Blob([contentJson], { type: NOTE_MIME });
 
-  const file = (await res.json()) as RawDriveFile;
+  let file: RawDriveFile;
+  if (contentBlob.size >= MULTIPART_THRESHOLD_BYTES) {
+    file = await uploadViaResumableSession({
+      token,
+      url: `${DRIVE_UPLOAD_API}?uploadType=resumable&fields=${fields}`,
+      method: 'POST',
+      metadata,
+      contentBlob,
+    });
+  } else {
+    const { boundary, body } = buildMultipartBody(metadata, contentJson);
+    const res = await driveFetch(
+      `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=${fields}`,
+      token,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body,
+      }
+    );
+    file = (await res.json()) as RawDriveFile;
+  }
+
   return {
     id: file.id,
     name: file.name,
@@ -334,21 +414,34 @@ export async function updateDriveNoteContent(
       sfElements: String(elementsCount),
     },
   };
-  const { boundary, body } = buildMultipartBody(metadata, contentJson);
+  const fields = 'id,modifiedTime,appProperties';
+  const contentBlob = new Blob([contentJson], { type: NOTE_MIME });
 
-  const res = await driveFetch(
-    `${DRIVE_UPLOAD_API}/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id,modifiedTime,appProperties`,
-    token,
-    {
+  let file: RawDriveFile;
+  if (contentBlob.size >= MULTIPART_THRESHOLD_BYTES) {
+    file = await uploadViaResumableSession({
+      token,
+      url: `${DRIVE_UPLOAD_API}/${encodeURIComponent(fileId)}?uploadType=resumable&fields=${fields}`,
       method: 'PATCH',
-      headers: {
-        'Content-Type': `multipart/related; boundary=${boundary}`,
-      },
-      body,
-    }
-  );
+      metadata,
+      contentBlob,
+    });
+  } else {
+    const { boundary, body } = buildMultipartBody(metadata, contentJson);
+    const res = await driveFetch(
+      `${DRIVE_UPLOAD_API}/${encodeURIComponent(fileId)}?uploadType=multipart&fields=${fields}`,
+      token,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body,
+      }
+    );
+    file = (await res.json()) as RawDriveFile;
+  }
 
-  const file = (await res.json()) as RawDriveFile;
   return {
     modifiedTime: file.modifiedTime ?? new Date().toISOString(),
   };

@@ -251,10 +251,6 @@ export const ContainerOverview: React.FC<ContainerOverviewProps> = ({
                           onClick={() => onSelectNote(note.id)}
                           className="mt-3 flex items-center gap-2 text-left text-xs text-slate-500 dark:text-slate-400"
                         >
-                          <span className="font-mono tabular-nums">
-                            {note.elementsCount ?? 0} elements
-                          </span>
-                          <span aria-hidden="true">·</span>
                           <span>{formatShortDate(note.modifiedTime)}</span>
                         </button>
                       </div>

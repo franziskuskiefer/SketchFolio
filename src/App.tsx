@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ChevronRight,
   LogOut,
   Moon,
@@ -36,6 +37,18 @@ import type {
   WorkspaceItem,
 } from './types/notes';
 import { createNoteJsonFromTemplate } from './utils/noteTemplates';
+import {
+  clearAllPendingDraftBackups,
+  deletePendingDraftBackup,
+  loadAllPendingDraftBackups,
+  savePendingDraftBackup,
+} from './utils/draftBackup';
+import {
+  createNoteJsonFromImportedMedia,
+  isExcalidrawFile,
+  isImageFile,
+  isPdfFile,
+} from './utils/mediaImport';
 import { AuthGate } from './components/AuthGate';
 import { SidebarTree } from './components/SidebarTree';
 import {
@@ -68,6 +81,7 @@ type ModalState =
       fileName: string;
       contentJson: string;
       elementsCount: number;
+      pageCount?: number;
       parentId: string;
     };
 
@@ -76,6 +90,7 @@ const SESSION_LOCATION_KEY = 'sketchfolio_active_view';
 export default function App() {
   const [user, setUser] = useState<GoogleUser | null>(() => getSavedUserHint());
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
+  const [hasEnteredWorkspace, setHasEnteredWorkspace] = useState<boolean>(false);
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -111,12 +126,16 @@ export default function App() {
   const [saveErrorByNote, setSaveErrorByNote] = useState<Record<string, string | null>>({});
   const [modal, setModal] = useState<ModalState>({ type: 'none' });
   const [isMutating, setIsMutating] = useState(false);
+  const [isImportingFiles, setIsImportingFiles] = useState(false);
+  const [importProgressLabel, setImportProgressLabel] = useState<string | null>(null);
 
   const latestDraftsRef = useRef<Record<string, PendingNoteDraft>>({});
   const autosaveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const inFlightSaveRef = useRef<Set<string>>(new Set());
   const autosaveEnabledRef = useRef(autosaveEnabled);
   autosaveEnabledRef.current = autosaveEnabled;
+  const hasEnteredWorkspaceRef = useRef(hasEnteredWorkspace);
+  hasEnteredWorkspaceRef.current = hasEnteredWorkspace;
 
   useEffect(() => {
     window.localStorage.setItem('sketchfolio_autosave', String(autosaveEnabled));
@@ -222,6 +241,32 @@ export default function App() {
           restoreLastLocation ? nextContainerId : prev ? prev : rootId
         );
 
+        if (restoreLastLocation) {
+          const backedUpDrafts = await loadAllPendingDraftBackups();
+          const validBackedUp: Record<string, PendingNoteDraft> = {};
+          for (const [id, backup] of Object.entries(backedUpDrafts)) {
+            if (loadedItems[id]?.kind === 'note') {
+              validBackedUp[id] = backup;
+            } else {
+              void deletePendingDraftBackup(id);
+            }
+          }
+          if (Object.keys(validBackedUp).length > 0) {
+            latestDraftsRef.current = {
+              ...validBackedUp,
+              ...latestDraftsRef.current,
+            };
+            setDrafts((prev) => ({ ...validBackedUp, ...prev }));
+            setSaveStatusByNote((prev) => {
+              const next = { ...prev };
+              for (const id of Object.keys(validBackedUp)) {
+                next[id] = 'pending';
+              }
+              return next;
+            });
+          }
+        }
+
         if (nextNoteId) {
           setIsLoadingNote(true);
           try {
@@ -248,22 +293,6 @@ export default function App() {
     preloadGoogleIdentityServices();
   }, []);
 
-  const handleLogin = async () => {
-    setIsSigningIn(true);
-    setAuthError(null);
-    try {
-      const result = await googleSignIn();
-      setUser(result.user);
-      setNeedsAuth(false);
-      await loadWorkspace(result.accessToken, true);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
-      setAuthError(msg);
-    } finally {
-      setIsSigningIn(false);
-    }
-  };
-
   const clearNoteAutosaveTimer = useCallback((noteId: string) => {
     const existing = autosaveTimersRef.current.get(noteId);
     if (existing) {
@@ -280,11 +309,15 @@ export default function App() {
       const token = getAccessToken();
       if (!token) {
         setNeedsAuth(true);
-        setAuthError('Please sign in with Google to save your note to Google Drive.');
+        setAuthError(
+          hasEnteredWorkspaceRef.current
+            ? 'Your Google Drive session expired — keep writing locally and tap Reconnect Drive to sync.'
+            : 'Please sign in with Google to save your note to Google Drive.'
+        );
         setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
         setSaveErrorByNote((prev) => ({
           ...prev,
-          [noteId]: 'Google session expired. Sign in again to sync.',
+          [noteId]: 'Session expired — backed up locally. Tap Reconnect Drive to sync.',
         }));
         return;
       }
@@ -321,6 +354,7 @@ export default function App() {
         const newestDraft = latestDraftsRef.current[noteId];
         if (!newestDraft || newestDraft.sceneVersion === draftToSave.sceneVersion) {
           delete latestDraftsRef.current[noteId];
+          void deletePendingDraftBackup(noteId);
           setDrafts((prev) => {
             if (!prev[noteId]) return prev;
             const next = { ...prev };
@@ -356,6 +390,38 @@ export default function App() {
     [clearNoteAutosaveTimer, handleDriveFailure]
   );
 
+  const handleLogin = async () => {
+    const wasInWorkspace = hasEnteredWorkspaceRef.current;
+    setIsSigningIn(true);
+    setAuthError(null);
+    try {
+      const result = await googleSignIn();
+      setUser(result.user);
+      setNeedsAuth(false);
+      setHasEnteredWorkspace(true);
+      hasEnteredWorkspaceRef.current = true;
+
+      if (wasInWorkspace) {
+        for (const [noteId, pending] of Object.entries(latestDraftsRef.current)) {
+          void performSaveNote(noteId, pending);
+        }
+        await loadWorkspace(result.accessToken, false);
+      } else {
+        await loadWorkspace(result.accessToken, true);
+        if (autosaveEnabledRef.current) {
+          for (const [noteId, pending] of Object.entries(latestDraftsRef.current)) {
+            void performSaveNote(noteId, pending);
+          }
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
+      setAuthError(msg);
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
   const flushPendingNote = useCallback(
     (noteId: string | null) => {
       if (!noteId || !autosaveEnabledRef.current) return;
@@ -371,6 +437,7 @@ export default function App() {
   const handleDraftChange = useCallback(
     (nextDraft: PendingNoteDraft) => {
       latestDraftsRef.current[nextDraft.noteId] = nextDraft;
+      void savePendingDraftBackup(nextDraft);
       setDrafts((prev) => ({ ...prev, [nextDraft.noteId]: nextDraft }));
       setSaveErrorByNote((prev) => ({ ...prev, [nextDraft.noteId]: null }));
 
@@ -405,6 +472,7 @@ export default function App() {
         sceneVersion: currentDraft?.sceneVersion ?? Date.now(),
       };
       latestDraftsRef.current[noteId] = draftToSave;
+      void savePendingDraftBackup(draftToSave);
       setDrafts((prev) => ({ ...prev, [noteId]: draftToSave }));
       void performSaveNote(noteId, draftToSave);
     },
@@ -417,6 +485,7 @@ export default function App() {
     }
     autosaveTimersRef.current.clear();
     latestDraftsRef.current = {};
+    await clearAllPendingDraftBackups();
     try {
       window.sessionStorage.removeItem(SESSION_LOCATION_KEY);
     } catch {
@@ -424,6 +493,8 @@ export default function App() {
     }
     await logout();
     setUser(null);
+    setHasEnteredWorkspace(false);
+    hasEnteredWorkspaceRef.current = false;
     setNeedsAuth(true);
     setItems({});
     setRootFolderId('');
@@ -439,7 +510,11 @@ export default function App() {
     const token = getAccessToken();
     if (!token) {
       setNeedsAuth(true);
-      setAuthError('Please sign in with Google to access Google Drive.');
+      setAuthError(
+        hasEnteredWorkspaceRef.current
+          ? 'Your Google Drive session expired. Tap "Reconnect Drive" to sync with Google Drive.'
+          : 'Please sign in with Google to access Google Drive.'
+      );
       return null;
     }
     return token;
@@ -454,7 +529,7 @@ export default function App() {
       setSelectedContainerId(noteItem.parentId);
     }
 
-    if (noteContents[noteId] !== undefined) {
+    if (noteContents[noteId] !== undefined || drafts[noteId] !== undefined) {
       setActiveNoteId(noteId);
       return;
     }
@@ -675,15 +750,53 @@ export default function App() {
   };
 
   const handleImportFiles = async (files: FileList, parentId: string) => {
-    const file = files[0];
-    if (!file) return;
+    const firstFile = files[0];
+    if (!firstFile) return;
+
+    if (isPdfFile(firstFile) || isImageFile(firstFile)) {
+      setIsImportingFiles(true);
+      setImportProgressLabel('Preparing document...');
+      setWorkspaceError(null);
+      try {
+        const imported = await createNoteJsonFromImportedMedia(files, {
+          locked: true,
+          onProgress: (done, total) => {
+            setImportProgressLabel(
+              total > 1 ? `Rendering page ${done}/${total}...` : 'Rendering...'
+            );
+          },
+        });
+        setModal({
+          type: 'confirmImport',
+          fileName: imported.suggestedName,
+          contentJson: imported.json,
+          elementsCount: imported.elementsCount,
+          pageCount: imported.pageCount,
+          parentId: parentId || rootFolderId,
+        });
+      } catch (err) {
+        setWorkspaceError(
+          err instanceof Error ? err.message : 'Could not import the selected PDF or image.'
+        );
+      } finally {
+        setIsImportingFiles(false);
+        setImportProgressLabel(null);
+      }
+      return;
+    }
+
+    if (!isExcalidrawFile(firstFile)) {
+      setWorkspaceError('Please choose a PDF, image (PNG/JPG/WebP), or .excalidraw file.');
+      return;
+    }
+
     try {
-      const text = await file.text();
+      const text = await firstFile.text();
       const parsed = JSON.parse(text);
       const elementsCount = Array.isArray(parsed.elements)
         ? parsed.elements.filter((el: { isDeleted?: boolean }) => !el.isDeleted).length
         : 0;
-      const cleanName = file.name.replace(/\.excalidraw(\.json)?$/i, '') || 'Imported Note';
+      const cleanName = firstFile.name.replace(/\.excalidraw(\.json)?$/i, '') || 'Imported Note';
       setModal({
         type: 'confirmImport',
         fileName: cleanName,
@@ -745,7 +858,7 @@ export default function App() {
     return trail;
   }, [activeNoteId, selectedContainerId, items, rootFolderId]);
 
-  if (needsAuth) {
+  if (!hasEnteredWorkspace && needsAuth) {
     return (
       <AuthGate
         existingEmail={user?.email ?? null}
@@ -838,27 +951,57 @@ export default function App() {
             {theme === 'light' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
           </button>
 
-          {!needsAuth && (
-            <div className="flex items-center gap-2 border-l border-slate-200 pl-2.5 dark:border-slate-800">
-              {(user?.email || user?.displayName) && (
+          <div className="flex items-center gap-2 border-l border-slate-200 pl-2.5 dark:border-slate-800">
+            {needsAuth ? (
+              <button
+                type="button"
+                onClick={() => void handleLogin()}
+                disabled={isSigningIn}
+                className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-600 disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isSigningIn ? 'animate-spin' : ''}`} />
+                <span>{isSigningIn ? 'Reconnecting...' : 'Reconnect Drive'}</span>
+              </button>
+            ) : (
+              (user?.email || user?.displayName) && (
                 <span className="hidden max-w-[160px] truncate text-xs text-slate-600 lg:inline dark:text-slate-300">
                   {user.email ?? user.displayName}
                 </span>
-              )}
-              <button
-                type="button"
-                onClick={() => void handleLogout()}
-                title="Sign out"
-                aria-label="Sign out"
-                className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Sign out</span>
-              </button>
-            </div>
-          )}
+              )
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title="Sign out"
+              aria-label="Sign out"
+              className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Sign out</span>
+            </button>
+          </div>
         </div>
       </header>
+
+      {needsAuth && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200">
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              {authError ||
+                'Your Google Drive session expired. Keep writing — your changes are backed up locally until you reconnect.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleLogin()}
+            disabled={isSigningIn}
+            className="shrink-0 rounded-md bg-amber-600 px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-amber-700 disabled:opacity-60"
+          >
+            {isSigningIn ? 'Reconnecting...' : 'Reconnect Drive'}
+          </button>
+        </div>
+      )}
 
       {workspaceError && (
         <div className="flex items-center justify-between border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
@@ -882,6 +1025,8 @@ export default function App() {
             selectedContainerId={selectedContainerId || rootFolderId}
             dirtyNoteIds={dirtyNoteIds}
             isLoading={isSyncing && Object.keys(items).length === 0}
+            isImporting={isImportingFiles}
+            importProgressLabel={importProgressLabel}
             onSelectNote={(noteId) => void handleSelectNote(noteId)}
             onSelectContainer={handleSelectContainer}
             onOpenCreate={(kind, parentId) =>
@@ -1036,6 +1181,7 @@ export default function App() {
           onConfirm={() => {
             clearNoteAutosaveTimer(modal.note.id);
             delete latestDraftsRef.current[modal.note.id];
+            void deletePendingDraftBackup(modal.note.id);
             setDrafts((prev) => {
               const next = { ...prev };
               delete next[modal.note.id];
@@ -1056,7 +1202,18 @@ export default function App() {
           confirmLabel="Create Copy"
           tone="primary"
           isSubmitting={isMutating}
-          onClose={() => setModal({ type: 'none' })}
+          errorMessage={
+            needsAuth
+              ? authError || 'Google Drive session expired. Reconnect Drive, then try again.'
+              : workspaceError
+          }
+          reconnectLabel="Reconnect Drive"
+          isReconnecting={isSigningIn}
+          onReconnect={needsAuth ? handleLogin : undefined}
+          onClose={() => {
+            setWorkspaceError(null);
+            setModal({ type: 'none' });
+          }}
           onConfirm={handleConfirmDuplicate}
         />
       )}
@@ -1064,11 +1221,26 @@ export default function App() {
       {modal.type === 'confirmImport' && (
         <ConfirmActionModal
           title="Upload Imported Note to Google Drive"
-          description={`Save "${modal.fileName}" (${modal.elementsCount} elements) as a new Excalidraw note in Google Drive?`}
+          description={
+            modal.pageCount
+              ? `Save "${modal.fileName}" (${modal.pageCount} ${modal.pageCount === 1 ? 'page' : 'pages'}) as a new annotatable note in Google Drive?`
+              : `Save "${modal.fileName}" as a new Excalidraw note in Google Drive?`
+          }
           confirmLabel="Upload to Drive"
           tone="primary"
           isSubmitting={isMutating}
-          onClose={() => setModal({ type: 'none' })}
+          errorMessage={
+            needsAuth
+              ? authError || 'Google Drive session expired — reconnect Drive, then tap Upload to Drive.'
+              : workspaceError
+          }
+          reconnectLabel="Reconnect Drive"
+          isReconnecting={isSigningIn}
+          onReconnect={needsAuth ? handleLogin : undefined}
+          onClose={() => {
+            setWorkspaceError(null);
+            setModal({ type: 'none' });
+          }}
           onConfirm={handleConfirmImport}
         />
       )}

@@ -499,6 +499,9 @@ interface ConfirmActionModalProps {
   tone: 'primary' | 'danger';
   isSubmitting: boolean;
   errorMessage?: string | null;
+  reconnectLabel?: string;
+  isReconnecting?: boolean;
+  onReconnect?: () => Promise<void> | void;
   onClose: () => void;
   onConfirm: () => Promise<void> | void;
 }
@@ -510,6 +513,9 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   tone,
   isSubmitting,
   errorMessage,
+  reconnectLabel,
+  isReconnecting = false,
+  onReconnect,
   onClose,
   onConfirm,
 }) => {
@@ -531,19 +537,29 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
           </div>
         )}
 
-        <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 pt-4 dark:border-slate-800">
+        <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-200 pt-4 dark:border-slate-800">
           <button
             type="button"
             onClick={onClose}
-            disabled={isSubmitting}
+            disabled={isSubmitting || isReconnecting}
             className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             Cancel
           </button>
+          {onReconnect && (
+            <button
+              type="button"
+              onClick={() => void onReconnect()}
+              disabled={isReconnecting || isSubmitting}
+              className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-amber-700 disabled:opacity-60"
+            >
+              {isReconnecting ? 'Reconnecting...' : reconnectLabel || 'Reconnect Drive'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void onConfirm()}
-            disabled={isSubmitting}
+            disabled={isSubmitting || isReconnecting}
             className={`rounded-lg px-4 py-2 text-xs font-medium text-white transition-colors disabled:opacity-60 ${
               tone === 'danger'
                 ? 'bg-rose-600 hover:bg-rose-700'

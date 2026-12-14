@@ -17,7 +17,8 @@ const USER_HINT_STORAGE_KEY = 'sketchfolio_user_hint';
 
 interface TokenResponse {
   access_token?: string;
-  expires_in?: number;
+  expires_in?: number | string;
+  scope?: string;
   error?: string;
   error_description?: string;
 }
@@ -215,8 +216,25 @@ export const googleSignIn = async (): Promise<{
           reject(new Error('Could not obtain Google Drive access token.'));
           return;
         }
-        const expiresInMs = Math.max(60, response.expires_in ?? 3600) * 1000;
-        tokenExpiresAt = Date.now() + expiresInMs - 30_000;
+        if (
+          typeof response.scope === 'string' &&
+          response.scope.trim().length > 0 &&
+          !response.scope.split(/\s+/).includes('https://www.googleapis.com/auth/drive.file')
+        ) {
+          reject(
+            new Error(
+              'Google Drive file permission was not granted. Please check the Google Drive box when signing in.'
+            )
+          );
+          return;
+        }
+        const parsedExpiresIn = Number(response.expires_in);
+        const expiresInSec =
+          Number.isFinite(parsedExpiresIn) && parsedExpiresIn > 0
+            ? Math.max(120, parsedExpiresIn)
+            : 3600;
+        const expiresInMs = expiresInSec * 1000;
+        tokenExpiresAt = Date.now() + expiresInMs - Math.min(30_000, Math.floor(expiresInMs / 4));
         resolve(response.access_token);
       },
       error_callback: (err) => {

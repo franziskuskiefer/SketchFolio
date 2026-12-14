@@ -21,6 +21,7 @@ import {
   Check,
   Download,
   FilePlus2,
+  ImagePlus,
   Lock,
   Palette,
   PanelLeftClose,
@@ -43,6 +44,7 @@ import {
   saveLibraryItems,
   toggleTemplateElementsLock,
 } from '../utils/noteTemplates';
+import { buildImportedMediaPages } from '../utils/mediaImport';
 
 export type NoteSaveStatus = 'idle' | 'pending' | 'saving' | 'saved' | 'error';
 
@@ -149,10 +151,14 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const [stylePanelPinned, setStylePanelPinned] = useState<boolean>(false);
   const [hasDesktopStylePanel, setHasDesktopStylePanel] = useState<boolean>(false);
   const [pageLockState, setPageLockState] = useState<PageLockState>('none');
+  const [isImportingMedia, setIsImportingMedia] = useState<boolean>(false);
+  const [importProgressLabel, setImportProgressLabel] = useState<string | null>(null);
+  const [mediaImportError, setMediaImportError] = useState<string | null>(null);
 
   const pageLockStateRef = useRef<PageLockState>(pageLockState);
   pageLockStateRef.current = pageLockState;
   const previousToolBeforeUnlockRef = useRef<AppState['activeTool']['type'] | null>(null);
+  const mediaInputRef = useRef<HTMLInputElement | null>(null);
 
   const penWidthRef = useRef(penWidth);
   penWidthRef.current = penWidth;
@@ -663,6 +669,87 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     }
   }, []);
 
+  const handleImportMediaIntoNote = useCallback(async (fileList: FileList) => {
+    const api = excalidrawAPIRef.current;
+    if (!api || fileList.length === 0) return;
+
+    setIsImportingMedia(true);
+    setMediaImportError(null);
+    setImportProgressLabel('Importing...');
+
+    try {
+      const allElements = api.getSceneElementsIncludingDeleted();
+      const activeElements = allElements.filter((el) => !el.isDeleted);
+      const appState = api.getAppState();
+      const zoom = appState.zoom?.value || 1;
+
+      let sheetX = 60;
+      let targetWidth = 960;
+      let maxBottom = 0;
+
+      for (const el of activeElements) {
+        const bottom = getElementBottomY(el);
+        if (bottom > maxBottom) {
+          maxBottom = bottom;
+        }
+        if ((el.type === 'rectangle' || el.type === 'image') && el.width >= 500 && el.height >= 400) {
+          sheetX = el.x;
+          targetWidth = Math.min(1200, Math.max(640, el.width));
+        }
+      }
+
+      const startY = activeElements.length > 0 ? Math.ceil(maxBottom + 64) : 40;
+      const shouldLock = pageLockStateRef.current !== 'unlocked';
+
+      const imported = await buildImportedMediaPages(fileList, {
+        startX: sheetX,
+        startY,
+        targetWidth,
+        locked: shouldLock,
+        onProgress: (done, total) => {
+          if (total > 1) {
+            setImportProgressLabel(`Importing ${done}/${total}...`);
+          }
+        },
+      });
+
+      if (imported.filesList.length > 0) {
+        api.addFiles(imported.filesList);
+      }
+
+      const nextElements = [...allElements, ...imported.elements];
+      const nextLockState = computePageLockState(nextElements);
+      pageLockStateRef.current = nextLockState;
+      setPageLockState(nextLockState);
+
+      const pageLeftScreen = (sheetX + appState.scrollX) * zoom;
+      const pageRightScreen = (sheetX + targetWidth + appState.scrollX) * zoom;
+      const needsHorizontalAlign = pageRightScreen < 80 || pageLeftScreen > appState.width - 80;
+
+      const nextScrollX = needsHorizontalAlign
+        ? appState.width / zoom > targetWidth
+          ? (appState.width / zoom - targetWidth) / 2 - sheetX
+          : 48 / zoom - sheetX
+        : appState.scrollX;
+
+      api.updateScene({
+        elements: nextElements,
+        appState: {
+          scrollX: nextScrollX,
+          scrollY: 48 / zoom - startY,
+        },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+    } catch (err) {
+      setMediaImportError(
+        err instanceof Error ? err.message : 'Could not import the selected PDF or image.'
+      );
+    } finally {
+      setIsImportingMedia(false);
+      setImportProgressLabel(null);
+    }
+  }, []);
+
   const flushDraftSnapshot = useCallback(
     (
       targetNoteId: string,
@@ -853,10 +940,6 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             {note.displayName}
           </span>
           <span aria-hidden="true">·</span>
-          <span className="font-mono tabular-nums whitespace-nowrap">
-            {draft?.elementsCount ?? note.elementsCount ?? 0} elements
-          </span>
-          <span aria-hidden="true">·</span>
           <span
             className={`flex items-center gap-1 whitespace-nowrap ${
               saveStatus === 'error'
@@ -907,6 +990,37 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             <FilePlus2 className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
             <span>+ Page</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => mediaInputRef.current?.click()}
+            disabled={isImportingMedia}
+            title="Import PDF pages or images onto this canvas to annotate"
+            className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            {isImportingMedia ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
+            ) : (
+              <ImagePlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            )}
+            <span className="hidden sm:inline">
+              {isImportingMedia ? (importProgressLabel || 'Importing...') : '+ PDF / Img'}
+            </span>
+          </button>
+
+          <input
+            ref={mediaInputRef}
+            type="file"
+            accept=".pdf,image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                void handleImportMediaIntoNote(e.target.files);
+                e.target.value = '';
+              }
+            }}
+          />
 
           {pageLockState !== 'none' && (
             <button
@@ -1203,6 +1317,19 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           )}
         </div>
       </div>
+
+      {mediaImportError && (
+        <div className="flex items-center justify-between border-b border-rose-200 bg-rose-50 px-4 py-1.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+          <span>{mediaImportError}</span>
+          <button
+            type="button"
+            onClick={() => setMediaImportError(null)}
+            className="font-medium underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div
         ref={canvasWrapperRef}
