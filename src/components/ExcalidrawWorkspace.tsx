@@ -684,7 +684,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       const zoom = appState.zoom?.value || 1;
 
       let sheetX = 60;
-      let targetWidth = 960;
+      let targetWidth = 1280;
       let maxBottom = 0;
 
       for (const el of activeElements) {
@@ -694,7 +694,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         }
         if ((el.type === 'rectangle' || el.type === 'image') && el.width >= 500 && el.height >= 400) {
           sheetX = el.x;
-          targetWidth = Math.min(1200, Math.max(640, el.width));
+          targetWidth = Math.min(1600, Math.max(960, el.width));
         }
       }
 
@@ -934,14 +934,14 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
-      <div className="relative z-20 flex shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex min-w-0 items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+      <div className="relative z-20 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-slate-200 bg-white px-3 py-2 sm:px-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex min-w-[140px] flex-1 items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">
           <span className="truncate font-medium text-slate-900 dark:text-slate-100">
             {note.displayName}
           </span>
-          <span aria-hidden="true">·</span>
+          <span aria-hidden="true" className="shrink-0">·</span>
           <span
-            className={`flex items-center gap-1 whitespace-nowrap ${
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap ${
               saveStatus === 'error'
                 ? 'font-medium text-rose-600 dark:text-rose-400'
                 : isSaving
@@ -968,7 +968,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           </span>
         </div>
 
-        <div ref={toolbarMenusRef} className="flex items-center gap-2 shrink-0">
+        <div ref={toolbarMenusRef} className="flex max-w-full flex-wrap items-center justify-end gap-1.5 sm:gap-2">
           {isDirty && (
             <button
               type="button"

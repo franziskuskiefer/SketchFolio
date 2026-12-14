@@ -18,6 +18,12 @@ import { createUniqueGroupId } from './noteTemplates';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+const STANDARD_FONT_DATA_URL = (() => {
+  const base = import.meta.env.BASE_URL || './';
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+  return `${normalizedBase}pdfjs-standard-fonts/`;
+})();
+
 const SUPPORTED_EXCALIDRAW_IMAGE_MIMES = new Set([
   'image/png',
   'image/jpeg',
@@ -104,10 +110,10 @@ function canvasToBestDataUrl(
   const pngUrl = canvas.toDataURL('image/png');
   // Lossless PNG keeps text razor-sharp and is usually small for text/vector PDFs;
   // only fall back to high-quality WebP for very large scanned/photo-heavy pages.
-  if (preferLossless || pngUrl.length <= 2_400_000) {
+  if (preferLossless || pngUrl.length <= 3_500_000) {
     return { dataURL: pngUrl, mimeType: 'image/png' };
   }
-  const webpUrl = canvas.toDataURL('image/webp', 0.95);
+  const webpUrl = canvas.toDataURL('image/webp', 0.96);
   if (webpUrl.startsWith('data:image/webp') && webpUrl.length < pngUrl.length) {
     return { dataURL: webpUrl, mimeType: 'image/webp' };
   }
@@ -117,15 +123,15 @@ function canvasToBestDataUrl(
   };
 }
 
-const MAX_PDF_RENDER_PIXELS = 12_000_000;
+const MAX_PDF_RENDER_PIXELS = 14_000_000;
 
 function computePdfRenderScale(baseWidth: number, baseHeight: number, numPages: number): number {
   const safeWidth = Math.max(1, baseWidth);
   const safeHeight = Math.max(1, baseHeight);
-  const desiredRenderWidth = numPages <= 12 ? 2300 : numPages <= 30 ? 1950 : 1650;
+  const desiredRenderWidth = numPages <= 12 ? 2600 : numPages <= 30 ? 2200 : 1850;
   const targetScale = desiredRenderWidth / safeWidth;
   const maxSafeScale = Math.sqrt(MAX_PDF_RENDER_PIXELS / (safeWidth * safeHeight));
-  return Math.min(3.8, maxSafeScale, Math.max(1.5, targetScale));
+  return Math.min(4.2, maxSafeScale, Math.max(1.8, targetScale));
 }
 
 async function normalizeImageFile(file: File): Promise<{
@@ -238,7 +244,7 @@ export async function buildImportedMediaPages(
 
   const startX = options.startX ?? 60;
   let currentY = options.startY ?? 40;
-  const targetWidth = options.targetWidth ?? 960;
+  const targetWidth = options.targetWidth ?? 1280;
   const locked = options.locked ?? true;
   const pageGap = 64;
 
@@ -255,7 +261,10 @@ export async function buildImportedMediaPages(
   for (const file of inputList) {
     if (isPdfFile(file)) {
       const arrayBuffer = await file.arrayBuffer();
-      const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) });
+      const loadingTask = pdfjsLib.getDocument({
+        data: new Uint8Array(arrayBuffer),
+        standardFontDataUrl: STANDARD_FONT_DATA_URL,
+      });
       const pdfDoc = await loadingTask.promise;
       const numPages = pdfDoc.numPages;
 
@@ -288,14 +297,15 @@ export async function buildImportedMediaPages(
             canvasContext: ctx,
             viewport,
             canvas,
+            intent: 'print',
           }).promise;
 
-          const { dataURL, mimeType } = canvasToBestDataUrl(canvas, numPages <= 15);
+          const { dataURL, mimeType } = canvasToBestDataUrl(canvas, numPages <= 20);
           canvas.width = 0;
           canvas.height = 0;
           page.cleanup();
 
-          const displayWidth = targetWidth;
+          const displayWidth = Math.max(1200, targetWidth);
           const displayHeight = Math.max(
             120,
             Math.round(displayWidth * (viewport.height / Math.max(1, viewport.width)))

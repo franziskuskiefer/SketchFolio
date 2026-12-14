@@ -29,6 +29,18 @@ function patchExcalidraw(code: string): string | null {
     changed = true;
   }
 
+  const imageDrawPattern =
+    /([a-zA-Z_$][\w$]*)\.drawImage\(\s*([a-zA-Z_$][\w$]*)\s*,\s*([a-zA-Z_$][\w$]*)\s*,\s*([a-zA-Z_$][\w$]*)\s*,\s*([a-zA-Z_$][\w$]*)\s*,\s*([a-zA-Z_$][\w$]*)\s*,\s*0\s*,\s*0\s*,\s*([a-zA-Z_$][\w$]*)\.width\s*,\s*\7\.height\s*\)/g;
+  if (imageDrawPattern.test(result)) {
+    imageDrawPattern.lastIndex = 0;
+    result = result.replace(
+      imageDrawPattern,
+      (match, ctxVar: string) =>
+        `(${ctxVar}.imageSmoothingEnabled=!0,${ctxVar}.imageSmoothingQuality="high",${match})`
+    );
+    changed = true;
+  }
+
   return changed ? result : null;
 }
 
@@ -95,7 +107,7 @@ export default defineConfig(({mode}) => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff,woff2,pfb,ttf}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {

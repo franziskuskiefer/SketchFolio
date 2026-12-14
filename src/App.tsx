@@ -877,8 +877,8 @@ export default function App() {
 
   return (
     <div className="fixed inset-0 flex flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <header className="relative z-30 flex h-14 shrink-0 items-center justify-between gap-6 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex min-w-0 items-center gap-3">
+      <header className="relative z-30 flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-slate-200 bg-white px-3 py-2 sm:px-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
           <button
             type="button"
             onClick={() => setSidebarOpen((prev) => !prev)}
@@ -901,7 +901,7 @@ export default function App() {
           </button>
 
           {breadcrumbs.length > 0 && (
-            <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-1 text-xs sm:flex">
+            <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-1 text-xs md:flex">
               {breadcrumbs.map((crumb) => (
                 <div key={crumb.id} className="flex min-w-0 items-center gap-1">
                   <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -924,7 +924,7 @@ export default function App() {
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <PWAInstallButton />
 
           <button
