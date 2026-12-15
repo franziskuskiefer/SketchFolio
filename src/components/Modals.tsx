@@ -1,5 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, FilePenLine, X, AlertTriangle, Check, FolderInput } from 'lucide-react';
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  CloudDownload,
+  CopyPlus,
+  FilePenLine,
+  FolderInput,
+  GitMerge,
+  Upload,
+  X,
+} from 'lucide-react';
 import type { ItemKind, NoteTemplateId, WorkspaceItem } from '../types/notes';
 import {
   NOTEBOOK_COLORS,
@@ -567,6 +578,154 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
             }`}
           >
             {isSubmitting ? 'Working...' : confirmLabel}
+          </button>
+        </div>
+      </div>
+    </BaseModal>
+  );
+};
+
+export type ConflictResolutionChoice = 'merge' | 'saveCopy' | 'keepMine' | 'useRemote';
+
+interface ConflictResolutionModalProps {
+  noteName: string;
+  remoteModifiedTime: string;
+  activeChoice: ConflictResolutionChoice | null;
+  errorMessage?: string | null;
+  isReconnecting?: boolean;
+  onReconnect?: () => Promise<void> | void;
+  onResolve: (choice: ConflictResolutionChoice) => Promise<void> | void;
+  onClose: () => void;
+}
+
+export const ConflictResolutionModal: React.FC<ConflictResolutionModalProps> = ({
+  noteName,
+  remoteModifiedTime,
+  activeChoice,
+  errorMessage,
+  isReconnecting = false,
+  onReconnect,
+  onResolve,
+  onClose,
+}) => {
+  const isBusy = activeChoice !== null || isReconnecting;
+  let formattedRemoteTime = remoteModifiedTime;
+  try {
+    formattedRemoteTime = new Date(remoteModifiedTime).toLocaleString();
+  } catch {
+    // Keep raw ISO timestamp if formatting fails
+  }
+
+  return (
+    <BaseModal title="Sync Conflict Detected" onClose={isBusy ? () => {} : onClose}>
+      <div className="space-y-4">
+        <div className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3 dark:border-amber-900/60 dark:bg-amber-950/40">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="text-xs leading-relaxed text-amber-950 dark:text-amber-200">
+            <p>
+              <strong>&ldquo;{noteName}&rdquo;</strong> was updated in Google Drive (
+              <span className="font-medium">{formattedRemoteTime}</span>) while you also have local edits.
+            </p>
+            <p className="mt-1 text-amber-800 dark:text-amber-300">
+              Saving now would overwrite the Drive changes. Choose how you want to resolve both versions:
+            </p>
+          </div>
+        </div>
+
+        {errorMessage && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+            {errorMessage}
+          </div>
+        )}
+
+        <div className="space-y-2">
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => void onResolve('merge')}
+            className="flex w-full items-start gap-3 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 text-left transition-colors hover:bg-indigo-100/70 disabled:opacity-60 dark:border-indigo-800/70 dark:bg-indigo-950/40 dark:hover:bg-indigo-950/70"
+          >
+            <GitMerge className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                {activeChoice === 'merge' ? 'Merging both versions...' : 'Merge Both Versions (Recommended)'}
+              </div>
+              <div className="mt-0.5 text-[11px] leading-snug text-slate-600 dark:text-slate-300">
+                Combine strokes, pages, and files from both Google Drive and your local edits into this note.
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => void onResolve('saveCopy')}
+            className="flex w-full items-start gap-3 rounded-xl border border-slate-200 bg-white p-3 text-left transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
+          >
+            <CopyPlus className="mt-0.5 h-4 w-4 shrink-0 text-slate-600 dark:text-slate-300" />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                {activeChoice === 'saveCopy' ? 'Saving local copy...' : 'Save Mine as a Copy'}
+              </div>
+              <div className="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                Save your edits as &ldquo;{noteName} (Conflict Copy)&rdquo; in Drive and load the Drive version here.
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => void onResolve('keepMine')}
+            className="flex w-full items-start gap-3 rounded-xl border border-slate-200 bg-white p-3 text-left transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
+          >
+            <Upload className="mt-0.5 h-4 w-4 shrink-0 text-slate-600 dark:text-slate-300" />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                {activeChoice === 'keepMine' ? 'Uploading your version...' : 'Keep Mine (Overwrite Drive)'}
+              </div>
+              <div className="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                Replace the version currently stored in Google Drive with your local edits.
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => void onResolve('useRemote')}
+            className="flex w-full items-start gap-3 rounded-xl border border-rose-200 bg-white p-3 text-left transition-colors hover:bg-rose-50/70 disabled:opacity-60 dark:border-rose-900/50 dark:bg-slate-900 dark:hover:bg-rose-950/30"
+          >
+            <CloudDownload className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-rose-700 dark:text-rose-300">
+                {activeChoice === 'useRemote' ? 'Loading Drive version...' : 'Use Google Drive Version (Discard Mine)'}
+              </div>
+              <div className="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                Discard your local unsaved edits and load the latest file from Google Drive.
+              </div>
+            </div>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-200 pt-3 dark:border-slate-800">
+          {onReconnect && (
+            <button
+              type="button"
+              onClick={() => void onReconnect()}
+              disabled={isBusy}
+              className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-amber-700 disabled:opacity-60"
+            >
+              {isReconnecting ? 'Reconnecting...' : 'Reconnect Drive'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={isBusy}
+            className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            Decide Later
           </button>
         </div>
       </div>

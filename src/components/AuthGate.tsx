@@ -2,6 +2,7 @@ import React from 'react';
 import { BookOpen, HardDrive, PenTool } from 'lucide-react';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { PWAInstallButton } from './PWAInstallButton';
+import { PWAUpdateButton } from './PWAUpdateButton';
 import { OfflineIndicator } from './OfflineIndicator';
 
 interface AuthGateProps {
@@ -19,14 +20,15 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 }) => {
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <header className="flex items-center justify-between gap-8 border-b border-slate-200 bg-white px-6 py-4 dark:border-slate-800 dark:bg-slate-900">
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 bg-white px-6 py-4 dark:border-slate-800 dark:bg-slate-900">
         <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 dark:text-slate-100">
           SketchFolio
         </span>
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
           <div className="hidden text-xs text-slate-500 whitespace-nowrap sm:block dark:text-slate-400">
             Excalidraw · Google Drive Storage
           </div>
+          <PWAUpdateButton />
           <PWAInstallButton />
         </div>
       </header>

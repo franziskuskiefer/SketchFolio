@@ -1,9 +1,9 @@
 import { createRoot } from 'react-dom/client';
-import { registerSW } from 'virtual:pwa-register';
 import '@excalidraw/excalidraw/index.css';
 import './index.css';
 import App from './App.tsx';
+import { initPWAUpdateRegistration } from './hooks/usePWAUpdate';
 
-registerSW({ immediate: true });
+initPWAUpdateRegistration();
 
 createRoot(document.getElementById('root')!).render(<App />);

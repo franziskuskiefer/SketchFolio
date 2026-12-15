@@ -398,6 +398,31 @@ export async function createDriveNote(
   };
 }
 
+export async function getDriveFileModifiedTime(
+  token: string,
+  fileId: string
+): Promise<{ exists: boolean; modifiedTime: string | null }> {
+  try {
+    const res = await driveFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?fields=id,modifiedTime,trashed`,
+      token
+    );
+    const file = (await res.json()) as RawDriveFile & { trashed?: boolean };
+    if (file.trashed) {
+      return { exists: false, modifiedTime: null };
+    }
+    return {
+      exists: true,
+      modifiedTime: file.modifiedTime ?? null,
+    };
+  } catch (err) {
+    if (err instanceof DriveApiError && err.status === 404) {
+      return { exists: false, modifiedTime: null };
+    }
+    throw err;
+  }
+}
+
 export async function getDriveNoteContent(token: string, fileId: string): Promise<string> {
   const res = await driveFetch(`${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media`, token);
   return res.text();

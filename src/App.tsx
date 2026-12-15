@@ -23,6 +23,7 @@ import {
   createDriveNotebook,
   createDriveNote,
   ensureRootFolder,
+  getDriveFileModifiedTime,
   getDriveNoteContent,
   listWorkspaceItems,
   moveDriveItem,
@@ -37,6 +38,7 @@ import type {
   WorkspaceItem,
 } from './types/notes';
 import { createNoteJsonFromTemplate } from './utils/noteTemplates';
+import { countActiveElementsInJson, mergeExcalidrawNotes } from './utils/noteMerge';
 import {
   clearAllPendingDraftBackups,
   deletePendingDraftBackup,
@@ -58,12 +60,16 @@ import {
 import { ContainerOverview } from './components/ContainerOverview';
 import {
   ConfirmActionModal,
+  ConflictResolutionModal,
   CreateItemModal,
   MoveItemModal,
   RenameItemModal,
+  type ConflictResolutionChoice,
 } from './components/Modals';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { PWAUpdateButton } from './components/PWAUpdateButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { checkForPWAUpdate } from './hooks/usePWAUpdate';
 
 type ModalState =
   | { type: 'none' }
@@ -83,6 +89,15 @@ type ModalState =
       elementsCount: number;
       pageCount?: number;
       parentId: string;
+    }
+  | {
+      type: 'conflict';
+      noteId: string;
+      noteName: string;
+      parentId: string;
+      localDraft: PendingNoteDraft;
+      remoteJson: string;
+      remoteModifiedTime: string;
     };
 
 const SESSION_LOCATION_KEY = 'sketchfolio_active_view';
@@ -125,6 +140,7 @@ export default function App() {
   const [saveStatusByNote, setSaveStatusByNote] = useState<Record<string, NoteSaveStatus>>({});
   const [saveErrorByNote, setSaveErrorByNote] = useState<Record<string, string | null>>({});
   const [modal, setModal] = useState<ModalState>({ type: 'none' });
+  const [conflictAction, setConflictAction] = useState<ConflictResolutionChoice | null>(null);
   const [isMutating, setIsMutating] = useState(false);
   const [isImportingFiles, setIsImportingFiles] = useState(false);
   const [importProgressLabel, setImportProgressLabel] = useState<string | null>(null);
@@ -132,6 +148,7 @@ export default function App() {
   const latestDraftsRef = useRef<Record<string, PendingNoteDraft>>({});
   const autosaveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const inFlightSaveRef = useRef<Set<string>>(new Set());
+  const conflictNoteIdsRef = useRef<Set<string>>(new Set());
   const autosaveEnabledRef = useRef(autosaveEnabled);
   autosaveEnabledRef.current = autosaveEnabled;
   const hasEnteredWorkspaceRef = useRef(hasEnteredWorkspace);
@@ -140,6 +157,8 @@ export default function App() {
   activeNoteIdRef.current = activeNoteId;
   const rootFolderIdRef = useRef(rootFolderId);
   rootFolderIdRef.current = rootFolderId;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const noteContentsRef = useRef(noteContents);
   noteContentsRef.current = noteContents;
   const loadedModifiedTimeRef = useRef<Record<string, string>>({});
@@ -422,10 +441,18 @@ export default function App() {
   }, []);
 
   const performSaveNote = useCallback(
-    async (noteId: string, draftToSave: PendingNoteDraft) => {
+    async (
+      noteId: string,
+      draftToSave: PendingNoteDraft,
+      options?: { skipConflictCheck?: boolean }
+    ): Promise<'saved' | 'conflict' | 'error' | 'skipped'> => {
       if (inFlightSaveRef.current.has(noteId)) {
-        return;
+        return 'skipped';
       }
+      if (!options?.skipConflictCheck && conflictNoteIdsRef.current.has(noteId)) {
+        return 'skipped';
+      }
+
       const token = getAccessToken();
       if (!token) {
         setNeedsAuth(true);
@@ -439,7 +466,7 @@ export default function App() {
           ...prev,
           [noteId]: 'Session expired — backed up locally. Tap Reconnect Drive to sync.',
         }));
-        return;
+        return 'error';
       }
 
       inFlightSaveRef.current.add(noteId);
@@ -447,6 +474,45 @@ export default function App() {
       setSaveErrorByNote((prev) => ({ ...prev, [noteId]: null }));
 
       try {
+        const baselineModifiedTime = loadedModifiedTimeRef.current[noteId];
+        if (!options?.skipConflictCheck && baselineModifiedTime) {
+          const remoteMeta = await getDriveFileModifiedTime(token, noteId);
+          if (!remoteMeta.exists) {
+            setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
+            setSaveErrorByNote((prev) => ({
+              ...prev,
+              [noteId]:
+                'This note was deleted or moved to Trash in Google Drive. Duplicate or export it to keep your edits.',
+            }));
+            return 'error';
+          }
+
+          if (remoteMeta.modifiedTime && remoteMeta.modifiedTime !== baselineModifiedTime) {
+            const remoteJson = await getDriveNoteContent(token, noteId);
+            clearNoteAutosaveTimer(noteId);
+            conflictNoteIdsRef.current.add(noteId);
+            setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
+            setSaveErrorByNote((prev) => ({
+              ...prev,
+              [noteId]: 'Sync conflict — newer version found in Google Drive.',
+            }));
+
+            const noteItem = itemsRef.current[noteId];
+            const latestLocal = latestDraftsRef.current[noteId] ?? draftToSave;
+            setConflictAction(null);
+            setModal({
+              type: 'conflict',
+              noteId,
+              noteName: noteItem?.displayName ?? 'Note',
+              parentId: noteItem?.parentId || rootFolderIdRef.current,
+              localDraft: latestLocal,
+              remoteJson,
+              remoteModifiedTime: remoteMeta.modifiedTime,
+            });
+            return 'conflict';
+          }
+        }
+
         const { modifiedTime } = await updateDriveNoteContent(
           token,
           noteId,
@@ -454,6 +520,7 @@ export default function App() {
           draftToSave.elementsCount
         );
 
+        conflictNoteIdsRef.current.delete(noteId);
         loadedModifiedTimeRef.current[noteId] = modifiedTime;
         setNoteContents((prev) => ({
           ...prev,
@@ -498,12 +565,15 @@ export default function App() {
         } else {
           setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'pending' }));
         }
+
+        return 'saved';
       } catch (err) {
         const message =
           err instanceof Error ? err.message : 'Failed to save note to Google Drive.';
         setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
         setSaveErrorByNote((prev) => ({ ...prev, [noteId]: message }));
         handleDriveFailure(err);
+        return 'error';
       } finally {
         inFlightSaveRef.current.delete(noteId);
       }
@@ -564,6 +634,15 @@ export default function App() {
 
       clearNoteAutosaveTimer(nextDraft.noteId);
 
+      if (conflictNoteIdsRef.current.has(nextDraft.noteId)) {
+        setSaveStatusByNote((prev) => ({ ...prev, [nextDraft.noteId]: 'error' }));
+        setSaveErrorByNote((prev) => ({
+          ...prev,
+          [nextDraft.noteId]: 'Sync conflict — click Retry save to resolve.',
+        }));
+        return;
+      }
+
       if (!autosaveEnabledRef.current) {
         setSaveStatusByNote((prev) => ({ ...prev, [nextDraft.noteId]: 'pending' }));
         return;
@@ -585,6 +664,7 @@ export default function App() {
   const handleSaveNoteNow = useCallback(
     (noteId: string, serializedJson: string, elementsCount: number) => {
       clearNoteAutosaveTimer(noteId);
+      conflictNoteIdsRef.current.delete(noteId);
       const currentDraft = latestDraftsRef.current[noteId];
       const draftToSave: PendingNoteDraft = {
         noteId,
@@ -605,6 +685,7 @@ export default function App() {
       clearTimeout(timer);
     }
     autosaveTimersRef.current.clear();
+    conflictNoteIdsRef.current.clear();
     latestDraftsRef.current = {};
     await clearAllPendingDraftBackups();
     try {
@@ -627,6 +708,7 @@ export default function App() {
     setDrafts({});
     setSaveStatusByNote({});
     setSaveErrorByNote({});
+    setModal({ type: 'none' });
   };
 
   const requireToken = useCallback((): string | null => {
@@ -652,32 +734,135 @@ export default function App() {
       setSelectedContainerId(noteItem.parentId);
     }
 
-    const hasFreshCache =
-      noteContents[noteId] !== undefined &&
-      (!noteItem || loadedModifiedTimeRef.current[noteId] === noteItem.modifiedTime);
+    const cachedContent = noteContentsRef.current[noteId];
+    const hasDraft = Boolean(latestDraftsRef.current[noteId]);
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    const token = getAccessToken();
 
-    if (hasFreshCache || drafts[noteId] !== undefined) {
-      setActiveNoteId(noteId);
+    if (!isOnline || !token) {
+      if (cachedContent !== undefined || hasDraft) {
+        setActiveNoteId(noteId);
+        if (!token && isOnline) {
+          requireToken();
+        }
+        return;
+      }
+      requireToken();
       return;
     }
 
-    const token = requireToken();
-    if (!token) return;
-
-    setActiveNoteId(noteId);
-    setIsLoadingNote(true);
+    // Open immediately from local draft or cache if present, while pulling latest metadata/content from Drive
+    if (cachedContent !== undefined || hasDraft) {
+      setActiveNoteId(noteId);
+    } else {
+      setActiveNoteId(noteId);
+      setIsLoadingNote(true);
+    }
     setWorkspaceError(null);
+
     try {
-      const content = await getDriveNoteContent(token, noteId);
-      if (noteItem) {
-        loadedModifiedTimeRef.current[noteId] = noteItem.modifiedTime;
+      const remoteMeta = await getDriveFileModifiedTime(token, noteId);
+      if (!remoteMeta.exists) {
+        if (!hasDraft && cachedContent === undefined && activeNoteIdRef.current === noteId) {
+          setActiveNoteId(null);
+        }
+        setWorkspaceError('This note no longer exists in Google Drive.');
+        return;
       }
-      setNoteContents((prev) => ({ ...prev, [noteId]: content }));
+
+      const baselineModified = loadedModifiedTimeRef.current[noteId];
+      const latestDraft = latestDraftsRef.current[noteId];
+
+      if (latestDraft) {
+        if (
+          remoteMeta.modifiedTime &&
+          baselineModified &&
+          remoteMeta.modifiedTime !== baselineModified
+        ) {
+          const remoteJson = await getDriveNoteContent(token, noteId);
+          clearNoteAutosaveTimer(noteId);
+          conflictNoteIdsRef.current.add(noteId);
+          setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
+          setSaveErrorByNote((prev) => ({
+            ...prev,
+            [noteId]: 'Sync conflict — newer version found in Google Drive.',
+          }));
+          setConflictAction(null);
+          setModal({
+            type: 'conflict',
+            noteId,
+            noteName: noteItem?.displayName ?? 'Note',
+            parentId: noteItem?.parentId || rootFolderIdRef.current,
+            localDraft: latestDraft,
+            remoteJson,
+            remoteModifiedTime: remoteMeta.modifiedTime,
+          });
+        }
+        return;
+      }
+
+      const needsRemoteContent =
+        cachedContent === undefined ||
+        !baselineModified ||
+        (remoteMeta.modifiedTime !== null && remoteMeta.modifiedTime !== baselineModified);
+
+      if (needsRemoteContent) {
+        const content = await getDriveNoteContent(token, noteId);
+        const targetModified = remoteMeta.modifiedTime ?? noteItem?.modifiedTime;
+        const draftStartedDuringFetch = latestDraftsRef.current[noteId];
+
+        if (!draftStartedDuringFetch && !inFlightSaveRef.current.has(noteId)) {
+          if (targetModified) {
+            loadedModifiedTimeRef.current[noteId] = targetModified;
+            setItems((prev) => {
+              const current = prev[noteId];
+              if (!current || current.modifiedTime === targetModified) return prev;
+              return {
+                ...prev,
+                [noteId]: {
+                  ...current,
+                  modifiedTime: targetModified,
+                },
+              };
+            });
+          }
+          setNoteContents((prev) =>
+            prev[noteId] === content ? prev : { ...prev, [noteId]: content }
+          );
+        } else if (
+          draftStartedDuringFetch &&
+          remoteMeta.modifiedTime &&
+          baselineModified &&
+          remoteMeta.modifiedTime !== baselineModified
+        ) {
+          conflictNoteIdsRef.current.add(noteId);
+          setConflictAction(null);
+          setModal({
+            type: 'conflict',
+            noteId,
+            noteName: noteItem?.displayName ?? 'Note',
+            parentId: noteItem?.parentId || rootFolderIdRef.current,
+            localDraft: draftStartedDuringFetch,
+            remoteJson: content,
+            remoteModifiedTime: remoteMeta.modifiedTime,
+          });
+        }
+      }
     } catch (err) {
-      setActiveNoteId(null);
-      handleDriveFailure(err);
+      if (
+        activeNoteIdRef.current === noteId &&
+        cachedContent === undefined &&
+        !latestDraftsRef.current[noteId]
+      ) {
+        setActiveNoteId(null);
+      }
+      if (err instanceof DriveAuthError || (cachedContent === undefined && !latestDraftsRef.current[noteId])) {
+        handleDriveFailure(err);
+      }
     } finally {
-      setIsLoadingNote(false);
+      if (activeNoteIdRef.current === noteId || cachedContent === undefined) {
+        setIsLoadingNote(false);
+      }
     }
   };
 
@@ -992,19 +1177,239 @@ export default function App() {
   }, [activeNoteId, selectedContainerId, items, rootFolderId]);
 
   const handleManualSync = useCallback(async () => {
+    checkForPWAUpdate(5_000);
     const token = requireToken();
     if (!token) return;
 
-    if (activeNoteIdRef.current && autosaveEnabledRef.current) {
-      const pending = latestDraftsRef.current[activeNoteIdRef.current];
+    const currentNoteId = activeNoteIdRef.current;
+    if (currentNoteId) {
+      const pending = latestDraftsRef.current[currentNoteId];
       if (pending) {
-        clearNoteAutosaveTimer(activeNoteIdRef.current);
-        await performSaveNote(activeNoteIdRef.current, pending);
+        conflictNoteIdsRef.current.delete(currentNoteId);
+        if (autosaveEnabledRef.current) {
+          clearNoteAutosaveTimer(currentNoteId);
+          const saveOutcome = await performSaveNote(currentNoteId, pending);
+          if (saveOutcome === 'conflict') {
+            return;
+          }
+        } else {
+          const baselineModifiedTime = loadedModifiedTimeRef.current[currentNoteId];
+          if (baselineModifiedTime) {
+            try {
+              const remoteMeta = await getDriveFileModifiedTime(token, currentNoteId);
+              if (
+                remoteMeta.exists &&
+                remoteMeta.modifiedTime &&
+                remoteMeta.modifiedTime !== baselineModifiedTime
+              ) {
+                const remoteJson = await getDriveNoteContent(token, currentNoteId);
+                const noteItem = itemsRef.current[currentNoteId];
+                conflictNoteIdsRef.current.add(currentNoteId);
+                setConflictAction(null);
+                setModal({
+                  type: 'conflict',
+                  noteId: currentNoteId,
+                  noteName: noteItem?.displayName ?? 'Note',
+                  parentId: noteItem?.parentId || rootFolderIdRef.current,
+                  localDraft: pending,
+                  remoteJson,
+                  remoteModifiedTime: remoteMeta.modifiedTime,
+                });
+                return;
+              }
+            } catch (err) {
+              handleDriveFailure(err);
+              return;
+            }
+          }
+        }
       }
     }
 
     await loadWorkspace(token, { forceActiveRefresh: true });
-  }, [clearNoteAutosaveTimer, loadWorkspace, performSaveNote, requireToken]);
+  }, [clearNoteAutosaveTimer, handleDriveFailure, loadWorkspace, performSaveNote, requireToken]);
+
+  const handleResolveConflict = useCallback(
+    async (choice: ConflictResolutionChoice) => {
+      if (modal.type !== 'conflict') return;
+      const { noteId, noteName, parentId, localDraft, remoteJson, remoteModifiedTime } = modal;
+
+      if (choice === 'useRemote') {
+        setConflictAction('useRemote');
+        clearNoteAutosaveTimer(noteId);
+        conflictNoteIdsRef.current.delete(noteId);
+        delete latestDraftsRef.current[noteId];
+        void deletePendingDraftBackup(noteId);
+        loadedModifiedTimeRef.current[noteId] = remoteModifiedTime;
+        const remoteCount = countActiveElementsInJson(remoteJson);
+        setNoteContents((prev) => ({ ...prev, [noteId]: remoteJson }));
+        setItems((prev) => {
+          const current = prev[noteId];
+          if (!current) return prev;
+          return {
+            ...prev,
+            [noteId]: {
+              ...current,
+              modifiedTime: remoteModifiedTime,
+              elementsCount: remoteCount,
+            },
+          };
+        });
+        setDrafts((prev) => {
+          if (!prev[noteId]) return prev;
+          const next = { ...prev };
+          delete next[noteId];
+          return next;
+        });
+        setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'saved' }));
+        setSaveErrorByNote((prev) => ({ ...prev, [noteId]: null }));
+        if (activeNoteIdRef.current === noteId) {
+          setDiscardVersion((v) => v + 1);
+        }
+        setConflictAction(null);
+        setModal({ type: 'none' });
+        return;
+      }
+
+      const token = requireToken();
+      if (!token) return;
+
+      setConflictAction(choice);
+      setWorkspaceError(null);
+
+      try {
+        if (choice === 'keepMine') {
+          const saveOutcome = await performSaveNote(noteId, localDraft, {
+            skipConflictCheck: true,
+          });
+          if (saveOutcome === 'saved') {
+            setModal({ type: 'none' });
+          }
+          return;
+        }
+
+        if (choice === 'saveCopy') {
+          clearNoteAutosaveTimer(noteId);
+          const createdCopy = await createDriveNote(
+            token,
+            `${noteName} (Conflict Copy)`,
+            parentId || rootFolderIdRef.current,
+            localDraft.serializedJson,
+            localDraft.elementsCount
+          );
+          loadedModifiedTimeRef.current[createdCopy.id] = createdCopy.modifiedTime;
+          loadedModifiedTimeRef.current[noteId] = remoteModifiedTime;
+
+          conflictNoteIdsRef.current.delete(noteId);
+          delete latestDraftsRef.current[noteId];
+          void deletePendingDraftBackup(noteId);
+
+          const remoteCount = countActiveElementsInJson(remoteJson);
+          setNoteContents((prev) => ({
+            ...prev,
+            [createdCopy.id]: localDraft.serializedJson,
+            [noteId]: remoteJson,
+          }));
+          setDrafts((prev) => {
+            if (!prev[noteId]) return prev;
+            const next = { ...prev };
+            delete next[noteId];
+            return next;
+          });
+          setSaveStatusByNote((prev) => ({
+            ...prev,
+            [noteId]: 'saved',
+            [createdCopy.id]: 'saved',
+          }));
+          setSaveErrorByNote((prev) => ({
+            ...prev,
+            [noteId]: null,
+            [createdCopy.id]: null,
+          }));
+
+          const refreshed = await listWorkspaceItems(token, rootFolderIdRef.current);
+          setItems(refreshed);
+          setItems((prev) => {
+            const orig = prev[noteId];
+            if (!orig) return prev;
+            return {
+              ...prev,
+              [noteId]: {
+                ...orig,
+                modifiedTime: remoteModifiedTime,
+                elementsCount: remoteCount,
+              },
+            };
+          });
+          if (activeNoteIdRef.current === noteId) {
+            setDiscardVersion((v) => v + 1);
+          }
+          setModal({ type: 'none' });
+          return;
+        }
+
+        if (choice === 'merge') {
+          clearNoteAutosaveTimer(noteId);
+          const merged = mergeExcalidrawNotes(localDraft.serializedJson, remoteJson);
+          const { modifiedTime } = await updateDriveNoteContent(
+            token,
+            noteId,
+            merged.json,
+            merged.elementsCount
+          );
+
+          conflictNoteIdsRef.current.delete(noteId);
+          loadedModifiedTimeRef.current[noteId] = modifiedTime;
+          delete latestDraftsRef.current[noteId];
+          void deletePendingDraftBackup(noteId);
+
+          setNoteContents((prev) => ({ ...prev, [noteId]: merged.json }));
+          setItems((prev) => {
+            const current = prev[noteId];
+            if (!current) return prev;
+            return {
+              ...prev,
+              [noteId]: {
+                ...current,
+                modifiedTime,
+                elementsCount: merged.elementsCount,
+              },
+            };
+          });
+          setDrafts((prev) => {
+            if (!prev[noteId]) return prev;
+            const next = { ...prev };
+            delete next[noteId];
+            return next;
+          });
+          setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'saved' }));
+          setSaveErrorByNote((prev) => ({ ...prev, [noteId]: null }));
+          if (activeNoteIdRef.current === noteId) {
+            setDiscardVersion((v) => v + 1);
+          }
+          setModal({ type: 'none' });
+        }
+      } catch (err) {
+        handleDriveFailure(err);
+      } finally {
+        setConflictAction(null);
+      }
+    },
+    [clearNoteAutosaveTimer, handleDriveFailure, modal, performSaveNote, requireToken]
+  );
+
+  const handleFlushDraftsBeforeRefresh = useCallback(async () => {
+    const token = getAccessToken();
+    if (!token || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      return;
+    }
+    const entries = Object.entries(latestDraftsRef.current);
+    for (const [id, pending] of entries) {
+      if (conflictNoteIdsRef.current.has(id)) continue;
+      clearNoteAutosaveTimer(id);
+      await performSaveNote(id, pending);
+    }
+  }, [clearNoteAutosaveTimer, performSaveNote]);
 
   useEffect(() => {
     if (!hasEnteredWorkspace || needsAuth || !rootFolderId) return;
@@ -1111,6 +1516,7 @@ export default function App() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <PWAUpdateButton onBeforeRefresh={handleFlushDraftsBeforeRefresh} />
           <PWAInstallButton />
 
           <button
@@ -1425,6 +1831,27 @@ export default function App() {
             setModal({ type: 'none' });
           }}
           onConfirm={handleConfirmImport}
+        />
+      )}
+
+      {modal.type === 'conflict' && (
+        <ConflictResolutionModal
+          noteName={modal.noteName}
+          remoteModifiedTime={modal.remoteModifiedTime}
+          activeChoice={conflictAction}
+          errorMessage={
+            needsAuth
+              ? authError || 'Google Drive session expired — reconnect Drive, then choose an option.'
+              : workspaceError
+          }
+          isReconnecting={isSigningIn}
+          onReconnect={needsAuth ? handleLogin : undefined}
+          onResolve={handleResolveConflict}
+          onClose={() => {
+            setWorkspaceError(null);
+            setConflictAction(null);
+            setModal({ type: 'none' });
+          }}
         />
       )}
 
