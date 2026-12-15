@@ -49,6 +49,7 @@ async function driveFetch(url: string, token: string, init: RequestInit = {}): P
   headers.set('Authorization', `Bearer ${token}`);
 
   const response = await fetch(url, {
+    cache: 'no-store',
     ...init,
     headers,
   });

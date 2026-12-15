@@ -136,6 +136,15 @@ export default function App() {
   autosaveEnabledRef.current = autosaveEnabled;
   const hasEnteredWorkspaceRef = useRef(hasEnteredWorkspace);
   hasEnteredWorkspaceRef.current = hasEnteredWorkspace;
+  const activeNoteIdRef = useRef(activeNoteId);
+  activeNoteIdRef.current = activeNoteId;
+  const rootFolderIdRef = useRef(rootFolderId);
+  rootFolderIdRef.current = rootFolderId;
+  const noteContentsRef = useRef(noteContents);
+  noteContentsRef.current = noteContents;
+  const loadedModifiedTimeRef = useRef<Record<string, string>>({});
+  const syncInFlightRef = useRef<boolean>(false);
+  const lastBackgroundSyncAtRef = useRef<number>(0);
 
   useEffect(() => {
     window.localStorage.setItem('sketchfolio_autosave', String(autosaveEnabled));
@@ -202,12 +211,40 @@ export default function App() {
   }, []);
 
   const loadWorkspace = useCallback(
-    async (token: string, restoreLastLocation = false) => {
-      setIsSyncing(true);
-      setWorkspaceError(null);
+    async (
+      token: string,
+      options:
+        | boolean
+        | {
+            restoreLastLocation?: boolean;
+            background?: boolean;
+            forceActiveRefresh?: boolean;
+          } = false
+    ) => {
+      const normalized =
+        typeof options === 'boolean' ? { restoreLastLocation: options } : options;
+      const restoreLastLocation = normalized.restoreLastLocation ?? false;
+      const background = normalized.background ?? false;
+      const forceActiveRefresh = normalized.forceActiveRefresh ?? false;
+
+      if (syncInFlightRef.current) {
+        return;
+      }
+
+      syncInFlightRef.current = true;
+      if (!background) {
+        setIsSyncing(true);
+        setWorkspaceError(null);
+      }
+
       try {
-        const rootId = await ensureRootFolder(token);
+        const rootId =
+          background && rootFolderIdRef.current
+            ? rootFolderIdRef.current
+            : await ensureRootFolder(token);
+        rootFolderIdRef.current = rootId;
         setRootFolderId(rootId);
+
         const loadedItems = await listWorkspaceItems(token, rootId);
         setItems(loadedItems);
 
@@ -237,9 +274,13 @@ export default function App() {
           }
         }
 
-        setSelectedContainerId((prev) =>
-          restoreLastLocation ? nextContainerId : prev ? prev : rootId
-        );
+        setSelectedContainerId((prev) => {
+          if (restoreLastLocation) return nextContainerId;
+          if (prev && (prev === rootId || loadedItems[prev]?.kind === 'notebook')) {
+            return prev;
+          }
+          return rootId;
+        });
 
         if (restoreLastLocation) {
           const backedUpDrafts = await loadAllPendingDraftBackups();
@@ -267,23 +308,102 @@ export default function App() {
           }
         }
 
-        if (nextNoteId) {
-          setIsLoadingNote(true);
-          try {
-            const content = await getDriveNoteContent(token, nextNoteId);
-            setNoteContents((prev) => ({ ...prev, [nextNoteId]: content }));
-            setActiveNoteId(nextNoteId);
-          } catch (noteErr) {
-            setActiveNoteId(null);
-            throw noteErr;
-          } finally {
-            setIsLoadingNote(false);
+        const targetActiveId = restoreLastLocation ? nextNoteId : activeNoteIdRef.current;
+
+        // Evict deleted or remotely modified non-active notes from cache so opening them fetches latest
+        const staleCacheIds: string[] = [];
+        for (const cachedId of Object.keys(noteContentsRef.current)) {
+          if (cachedId === targetActiveId) continue;
+          if (latestDraftsRef.current[cachedId] || inFlightSaveRef.current.has(cachedId)) continue;
+          const remoteItem = loadedItems[cachedId];
+          if (
+            !remoteItem ||
+            (loadedModifiedTimeRef.current[cachedId] &&
+              loadedModifiedTimeRef.current[cachedId] !== remoteItem.modifiedTime)
+          ) {
+            staleCacheIds.push(cachedId);
+            delete loadedModifiedTimeRef.current[cachedId];
+          }
+        }
+        if (staleCacheIds.length > 0) {
+          setNoteContents((prev) => {
+            const next = { ...prev };
+            for (const id of staleCacheIds) {
+              delete next[id];
+            }
+            return next;
+          });
+        }
+
+        if (targetActiveId) {
+          const remoteActive = loadedItems[targetActiveId];
+          if (!remoteActive && !latestDraftsRef.current[targetActiveId]) {
+            if (!restoreLastLocation) {
+              setActiveNoteId(null);
+            }
+          } else if (
+            remoteActive &&
+            !latestDraftsRef.current[targetActiveId] &&
+            !inFlightSaveRef.current.has(targetActiveId)
+          ) {
+            const isMissingContent = noteContentsRef.current[targetActiveId] === undefined;
+            const hasNewerRemote =
+              loadedModifiedTimeRef.current[targetActiveId] !== remoteActive.modifiedTime;
+            const shouldFetchActive =
+              restoreLastLocation || forceActiveRefresh || isMissingContent || hasNewerRemote;
+
+            if (shouldFetchActive) {
+              if (restoreLastLocation || isMissingContent) {
+                setIsLoadingNote(true);
+              }
+              try {
+                const content = await getDriveNoteContent(token, targetActiveId);
+                // Re-check before applying in case user started editing while download was in flight
+                if (
+                  !latestDraftsRef.current[targetActiveId] &&
+                  !inFlightSaveRef.current.has(targetActiveId)
+                ) {
+                  loadedModifiedTimeRef.current[targetActiveId] = remoteActive.modifiedTime;
+                  setNoteContents((prev) =>
+                    prev[targetActiveId] === content ? prev : { ...prev, [targetActiveId]: content }
+                  );
+                }
+                if (restoreLastLocation) {
+                  setActiveNoteId(targetActiveId);
+                }
+              } catch (noteErr) {
+                if (restoreLastLocation) {
+                  setActiveNoteId(null);
+                  throw noteErr;
+                }
+                if (noteErr instanceof DriveAuthError) {
+                  throw noteErr;
+                }
+                if (!background) {
+                  throw noteErr;
+                }
+              } finally {
+                if (restoreLastLocation || isMissingContent) {
+                  setIsLoadingNote(false);
+                }
+              }
+            } else if (restoreLastLocation) {
+              setActiveNoteId(targetActiveId);
+            }
+          } else if (restoreLastLocation && remoteActive) {
+            setActiveNoteId(targetActiveId);
           }
         }
       } catch (err) {
-        handleDriveFailure(err);
+        if (err instanceof DriveAuthError || !background) {
+          handleDriveFailure(err);
+        }
       } finally {
-        setIsSyncing(false);
+        syncInFlightRef.current = false;
+        lastBackgroundSyncAtRef.current = Date.now();
+        if (!background) {
+          setIsSyncing(false);
+        }
       }
     },
     [handleDriveFailure]
@@ -334,6 +454,7 @@ export default function App() {
           draftToSave.elementsCount
         );
 
+        loadedModifiedTimeRef.current[noteId] = modifiedTime;
         setNoteContents((prev) => ({
           ...prev,
           [noteId]: draftToSave.serializedJson,
@@ -498,6 +619,8 @@ export default function App() {
     setNeedsAuth(true);
     setItems({});
     setRootFolderId('');
+    rootFolderIdRef.current = '';
+    loadedModifiedTimeRef.current = {};
     setActiveNoteId(null);
     setSelectedContainerId('');
     setNoteContents({});
@@ -529,7 +652,11 @@ export default function App() {
       setSelectedContainerId(noteItem.parentId);
     }
 
-    if (noteContents[noteId] !== undefined || drafts[noteId] !== undefined) {
+    const hasFreshCache =
+      noteContents[noteId] !== undefined &&
+      (!noteItem || loadedModifiedTimeRef.current[noteId] === noteItem.modifiedTime);
+
+    if (hasFreshCache || drafts[noteId] !== undefined) {
       setActiveNoteId(noteId);
       return;
     }
@@ -542,6 +669,9 @@ export default function App() {
     setWorkspaceError(null);
     try {
       const content = await getDriveNoteContent(token, noteId);
+      if (noteItem) {
+        loadedModifiedTimeRef.current[noteId] = noteItem.modifiedTime;
+      }
       setNoteContents((prev) => ({ ...prev, [noteId]: content }));
     } catch (err) {
       setActiveNoteId(null);
@@ -605,6 +735,7 @@ export default function App() {
           json,
           elementsCount
         );
+        loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
         setNoteContents((prev) => ({ ...prev, [created.id]: json }));
         setActiveNoteId(created.id);
       } else {
@@ -737,6 +868,7 @@ export default function App() {
         json,
         elementsCount
       );
+      loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
       setNoteContents((prev) => ({ ...prev, [created.id]: json }));
       const refreshed = await listWorkspaceItems(token, rootFolderId);
       setItems(refreshed);
@@ -824,6 +956,7 @@ export default function App() {
         modal.contentJson,
         modal.elementsCount
       );
+      loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
       setNoteContents((prev) => ({ ...prev, [created.id]: modal.contentJson }));
       const refreshed = await listWorkspaceItems(token, rootFolderId);
       setItems(refreshed);
@@ -857,6 +990,59 @@ export default function App() {
 
     return trail;
   }, [activeNoteId, selectedContainerId, items, rootFolderId]);
+
+  const handleManualSync = useCallback(async () => {
+    const token = requireToken();
+    if (!token) return;
+
+    if (activeNoteIdRef.current && autosaveEnabledRef.current) {
+      const pending = latestDraftsRef.current[activeNoteIdRef.current];
+      if (pending) {
+        clearNoteAutosaveTimer(activeNoteIdRef.current);
+        await performSaveNote(activeNoteIdRef.current, pending);
+      }
+    }
+
+    await loadWorkspace(token, { forceActiveRefresh: true });
+  }, [clearNoteAutosaveTimer, loadWorkspace, performSaveNote, requireToken]);
+
+  useEffect(() => {
+    if (!hasEnteredWorkspace || needsAuth || !rootFolderId) return;
+
+    const triggerBackgroundRefresh = (minGapMs: number) => {
+      if (document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (Date.now() - lastBackgroundSyncAtRef.current < minGapMs) return;
+      const token = getAccessToken();
+      if (!token) return;
+      void loadWorkspace(token, { background: true });
+    };
+
+    const intervalId = window.setInterval(() => {
+      triggerBackgroundRefresh(20_000);
+    }, 25_000);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        triggerBackgroundRefresh(8_000);
+      }
+    };
+
+    const handleOnline = () => {
+      triggerBackgroundRefresh(3_000);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [hasEnteredWorkspace, needsAuth, rootFolderId, loadWorkspace]);
 
   if (!hasEnteredWorkspace && needsAuth) {
     return (
@@ -929,13 +1115,10 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => {
-              const token = requireToken();
-              if (token) void loadWorkspace(token);
-            }}
+            onClick={() => void handleManualSync()}
             disabled={isSyncing}
-            title="Refresh from Google Drive"
-            aria-label="Refresh from Google Drive"
+            title="Sync with Google Drive"
+            aria-label="Sync with Google Drive"
             className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />

@@ -23,6 +23,7 @@ import {
   FilePlus2,
   ImagePlus,
   Lock,
+  Menu,
   Palette,
   PanelLeftClose,
   PenTool,
@@ -117,7 +118,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   onRequestDiscard,
 }) => {
   const excalidrawAPIRef = useRef<ExcalidrawImperativeAPI | null>(null);
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [penMenuOpen, setPenMenuOpen] = useState(false);
   const toolbarMenusRef = useRef<HTMLDivElement | null>(null);
 
@@ -410,19 +411,19 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   }, [note.id, discardVersion]);
 
   useEffect(() => {
-    if (!penMenuOpen && !exportMenuOpen) return;
+    if (!penMenuOpen && !moreMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       if (
         toolbarMenusRef.current &&
         !toolbarMenusRef.current.contains(event.target as Node)
       ) {
         setPenMenuOpen(false);
-        setExportMenuOpen(false);
+        setMoreMenuOpen(false);
       }
     };
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
-  }, [penMenuOpen, exportMenuOpen]);
+  }, [penMenuOpen, moreMenuOpen]);
 
   const sourceJson = draft?.serializedJson ?? rawJson;
 
@@ -483,10 +484,60 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   }, [rawJson]);
 
   const lastReportedVersionRef = useRef<number>(draft?.sceneVersion ?? driveSceneVersion);
+  const lastKnownSceneJsonRef = useRef<string>(sourceJson);
+
+  useEffect(() => {
+    lastKnownSceneJsonRef.current = sourceJson;
+  }, [note.id, discardVersion]);
 
   useEffect(() => {
     lastReportedVersionRef.current = draft?.sceneVersion ?? driveSceneVersion;
   }, [note.id, driveSceneVersion, draft?.sceneVersion]);
+
+  useEffect(() => {
+    if (draft) return;
+    if (rawJson === lastKnownSceneJsonRef.current) return;
+
+    const api = excalidrawAPIRef.current;
+    if (!api) return;
+    const appState = api.getAppState();
+    if (appState.cursorButton === 'down' || appState.editingTextElement) return;
+
+    try {
+      const parsed = JSON.parse(rawJson);
+      const restored = restore(
+        {
+          elements: parsed.elements ?? [],
+          appState: parsed.appState ?? {},
+          files: parsed.files ?? {},
+        },
+        null,
+        null
+      );
+      lastKnownSceneJsonRef.current = rawJson;
+      const nextVersion = getSceneVersion(restored.elements);
+      lastReportedVersionRef.current = nextVersion;
+
+      const fileList = Object.values(restored.files ?? {});
+      if (fileList.length > 0) {
+        api.addFiles(fileList);
+      }
+
+      const nextLockState = computePageLockState(restored.elements);
+      pageLockStateRef.current = nextLockState;
+      setPageLockState(nextLockState);
+
+      api.updateScene({
+        elements: restored.elements,
+        appState: {
+          viewBackgroundColor: restored.appState.viewBackgroundColor,
+        },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+    } catch {
+      // Ignore malformed remote JSON
+    }
+  }, [note.id, rawJson, draft]);
 
   const isDirty = Boolean(draft && draft.sceneVersion !== driveSceneVersion);
 
@@ -766,6 +817,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       lastReportedVersionRef.current = version;
       const activeElements = elements.filter((el) => !el.isDeleted);
       const serializedJson = serializeAsJSON(elements, appState, files, 'local');
+      lastKnownSceneJsonRef.current = serializedJson;
       queueMicrotask(() => {
         onDraftChangeRef.current({
           noteId: targetNoteId,
@@ -884,6 +936,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     const files = api.getFiles();
     const activeCount = elements.filter((el) => !el.isDeleted).length;
     const json = serializeAsJSON(elements, appState, files, 'local');
+    lastKnownSceneJsonRef.current = json;
     lastReportedVersionRef.current = getSceneVersion(allElements);
     onSaveNowRef.current(json, activeCount);
   }, [draft]);
@@ -900,7 +953,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   }, [triggerSave]);
 
   const handleExport = async (format: 'png' | 'svg' | 'excalidraw') => {
-    setExportMenuOpen(false);
+    setMoreMenuOpen(false);
     const api = excalidrawAPIRef.current;
     if (!api) return;
     const elements = api.getSceneElements();
@@ -1056,7 +1109,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => {
-                setExportMenuOpen(false);
+                setMoreMenuOpen(false);
                 setPenMenuOpen((prev) => !prev);
               }}
               aria-expanded={penMenuOpen}
@@ -1248,64 +1301,12 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onToggleAutosave}
-            aria-pressed={autosaveEnabled}
-            className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-              autosaveEnabled
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
-                : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
-            }`}
-          >
-            {autosaveEnabled ? 'Autosave on' : 'Autosave off'}
-          </button>
-
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                setPenMenuOpen(false);
-                setExportMenuOpen((prev) => !prev);
-              }}
-              className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>Export</span>
-            </button>
-            {exportMenuOpen && (
-              <div className="absolute right-0 top-9 z-40 w-44 rounded-lg border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-900">
-                <button
-                  type="button"
-                  onClick={() => void handleExport('png')}
-                  className="block w-full px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  Download PNG Image
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleExport('svg')}
-                  className="block w-full px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  Download SVG Vector
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleExport('excalidraw')}
-                  className="block w-full px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  Download .excalidraw
-                </button>
-              </div>
-            )}
-          </div>
-
           {(!autosaveEnabled || saveStatus === 'error') && (
             <button
               type="button"
               onClick={triggerSave}
               disabled={isSaving || (!isDirty && saveStatus !== 'error')}
-              className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 isDirty || saveStatus === 'error'
                   ? 'bg-indigo-600 text-white hover:bg-indigo-700'
                   : 'border border-slate-200 bg-slate-50 text-slate-400 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-500'
@@ -1315,6 +1316,85 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
               <span>{saveStatus === 'error' ? 'Retry save' : isSaving ? 'Saving...' : 'Save to Drive'}</span>
             </button>
           )}
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setPenMenuOpen(false);
+                setMoreMenuOpen((prev) => !prev);
+              }}
+              aria-expanded={moreMenuOpen}
+              aria-label="Autosave and export menu"
+              title="Autosave & Export options"
+              className="flex items-center justify-center rounded-lg border border-slate-200 p-1.5 text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+
+            {moreMenuOpen && (
+              <div className="absolute right-0 top-9 z-40 w-56 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                <div className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2">
+                  <div>
+                    <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                      Autosave
+                    </div>
+                    <div className="text-[10px] leading-snug text-slate-400">
+                      {autosaveEnabled ? 'Automatically syncing edits' : 'Manual save only'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autosaveEnabled}
+                    aria-label="Toggle autosave to Google Drive"
+                    onClick={onToggleAutosave}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      autosaveEnabled
+                        ? 'bg-emerald-600'
+                        : 'bg-slate-200 dark:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                        autosaveEnabled ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Export
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('png')}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Download className="h-3.5 w-3.5 text-slate-400" />
+                  <span>Download PNG Image</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('svg')}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Download className="h-3.5 w-3.5 text-slate-400" />
+                  <span>Download SVG Vector</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('excalidraw')}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Download className="h-3.5 w-3.5 text-slate-400" />
+                  <span>Download .excalidraw</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
