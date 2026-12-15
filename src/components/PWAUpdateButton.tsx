@@ -23,7 +23,10 @@ export const PWAUpdateButton: React.FC<PWAUpdateButtonProps> = ({ onBeforeRefres
       className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
     >
       <RefreshCw className={`h-3.5 w-3.5 ${isUpdating ? 'animate-spin' : ''}`} />
-      <span>{isUpdating ? 'Updating...' : 'Update available · Refresh'}</span>
+      <span className="sm:hidden">{isUpdating ? 'Updating...' : 'Refresh'}</span>
+      <span className="hidden sm:inline">
+        {isUpdating ? 'Updating...' : 'Update · Refresh'}
+      </span>
     </button>
   );
 };

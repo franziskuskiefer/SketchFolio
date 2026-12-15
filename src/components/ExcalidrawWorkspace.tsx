@@ -6,7 +6,6 @@ import {
   WelcomeScreen,
   exportToBlob,
   exportToSvg,
-  getSceneVersion,
   newElementWith,
   restore,
   serializeAsJSON,
@@ -70,6 +69,18 @@ function formatPenWidth(value: number): string {
   return value.toFixed(2).replace(/\.?0+$/, '');
 }
 
+function getComparableSceneVersion(elements: readonly ExcalidrawElement[]): number {
+  let sum = 0;
+  let count = 0;
+  for (const el of elements) {
+    if (!el.isDeleted) {
+      sum += el.version ?? 0;
+      count += 1;
+    }
+  }
+  return sum * 100003 + count;
+}
+
 type PageLockState = 'none' | 'locked' | 'unlocked';
 
 function computePageLockState(elements: readonly ExcalidrawElement[]): PageLockState {
@@ -99,7 +110,7 @@ interface ExcalidrawWorkspaceProps {
   saveErrorMessage: string | null;
   onToggleAutosave: () => void;
   onDraftChange: (draft: PendingNoteDraft) => void;
-  onSaveNow: (serializedJson: string, elementsCount: number) => void;
+  onSaveNow: (serializedJson: string, elementsCount: number, sceneVersion?: number) => void;
   onRequestDiscard: () => void;
 }
 
@@ -477,22 +488,19 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const driveSceneVersion = useMemo(() => {
     try {
       const parsed = JSON.parse(rawJson);
-      return getSceneVersion(parsed.elements ?? []);
+      return getComparableSceneVersion(Array.isArray(parsed.elements) ? parsed.elements : []);
     } catch {
       return 0;
     }
   }, [rawJson]);
 
-  const lastReportedVersionRef = useRef<number>(draft?.sceneVersion ?? driveSceneVersion);
+  const lastReportedVersionRef = useRef<number>(getComparableSceneVersion(initialData.elements));
   const lastKnownSceneJsonRef = useRef<string>(sourceJson);
 
   useEffect(() => {
     lastKnownSceneJsonRef.current = sourceJson;
+    lastReportedVersionRef.current = getComparableSceneVersion(initialData.elements);
   }, [note.id, discardVersion]);
-
-  useEffect(() => {
-    lastReportedVersionRef.current = draft?.sceneVersion ?? driveSceneVersion;
-  }, [note.id, driveSceneVersion, draft?.sceneVersion]);
 
   useEffect(() => {
     if (draft) return;
@@ -515,7 +523,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         null
       );
       lastKnownSceneJsonRef.current = rawJson;
-      const nextVersion = getSceneVersion(restored.elements);
+      const nextVersion = getComparableSceneVersion(restored.elements);
       lastReportedVersionRef.current = nextVersion;
 
       const fileList = Object.values(restored.files ?? {});
@@ -852,7 +860,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         });
       }
 
-      const version = getSceneVersion(elements);
+      const version = getComparableSceneVersion(elements);
       if (version === lastReportedVersionRef.current) {
         return;
       }
@@ -869,7 +877,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           const api = excalidrawAPIRef.current;
           if (!api || noteIdRef.current !== targetNoteId) return;
           const liveElements = api.getSceneElementsIncludingDeleted();
-          const liveVersion = getSceneVersion(liveElements);
+          const liveVersion = getComparableSceneVersion(liveElements);
           if (liveVersion === lastReportedVersionRef.current) return;
           flushDraftSnapshot(
             targetNoteId,
@@ -926,7 +934,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     if (!api) {
       if (draft) {
         lastReportedVersionRef.current = draft.sceneVersion;
-        onSaveNowRef.current(draft.serializedJson, draft.elementsCount);
+        onSaveNowRef.current(draft.serializedJson, draft.elementsCount, draft.sceneVersion);
       }
       return;
     }
@@ -936,9 +944,10 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     const files = api.getFiles();
     const activeCount = elements.filter((el) => !el.isDeleted).length;
     const json = serializeAsJSON(elements, appState, files, 'local');
+    const nextVersion = getComparableSceneVersion(allElements);
     lastKnownSceneJsonRef.current = json;
-    lastReportedVersionRef.current = getSceneVersion(allElements);
-    onSaveNowRef.current(json, activeCount);
+    lastReportedVersionRef.current = nextVersion;
+    onSaveNowRef.current(json, activeCount, nextVersion);
   }, [draft]);
 
   useEffect(() => {
@@ -987,94 +996,8 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
-      <div className="relative z-20 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-slate-200 bg-white px-3 py-2 sm:px-4 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex min-w-[140px] flex-1 items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">
-          <span className="truncate font-medium text-slate-900 dark:text-slate-100">
-            {note.displayName}
-          </span>
-          <span aria-hidden="true" className="shrink-0">·</span>
-          <span
-            className={`flex shrink-0 items-center gap-1 whitespace-nowrap ${
-              saveStatus === 'error'
-                ? 'font-medium text-rose-600 dark:text-rose-400'
-                : isSaving
-                ? 'text-indigo-600 dark:text-indigo-400'
-                : ''
-            }`}
-            title={saveErrorMessage ?? undefined}
-          >
-            {isSaving && <RefreshCw className="h-3 w-3 animate-spin" />}
-            {!isSaving && !isDirty && saveStatus !== 'error' && (
-              <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-            )}
-            <span>
-              {saveStatus === 'error'
-                ? 'Save failed'
-                : isSaving
-                ? 'Saving to Drive...'
-                : isDirty
-                ? autosaveEnabled
-                  ? 'Pending autosave...'
-                  : 'Unsaved edits'
-                : 'Saved to Drive'}
-            </span>
-          </span>
-        </div>
-
-        <div ref={toolbarMenusRef} className="flex max-w-full flex-wrap items-center justify-end gap-1.5 sm:gap-2">
-          {isDirty && (
-            <button
-              type="button"
-              onClick={onRequestDiscard}
-              disabled={isSaving}
-              className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>Discard</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={handleAppendPage}
-            title="Append a ruled lined page below your notes (also available in Excalidraw Library)"
-            className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
-          >
-            <FilePlus2 className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-            <span>+ Page</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => mediaInputRef.current?.click()}
-            disabled={isImportingMedia}
-            title="Import PDF pages or images onto this canvas to annotate"
-            className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
-          >
-            {isImportingMedia ? (
-              <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
-            ) : (
-              <ImagePlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-            )}
-            <span className="hidden sm:inline">
-              {isImportingMedia ? (importProgressLabel || 'Importing...') : '+ PDF / Img'}
-            </span>
-          </button>
-
-          <input
-            ref={mediaInputRef}
-            type="file"
-            accept=".pdf,image/*"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files && e.target.files.length > 0) {
-                void handleImportMediaIntoNote(e.target.files);
-                e.target.value = '';
-              }
-            }}
-          />
-
+      <div className="relative z-20 flex h-11 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 sm:px-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
           {pageLockState !== 'none' && (
             <button
               type="button"
@@ -1085,7 +1008,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                   ? 'Pages and template elements are unlocked for dragging — tap to lock them back down'
                   : 'Unlock pages and template elements so you can tap and drag them'
               }
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 pageLockState === 'unlocked'
                   ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300'
                   : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'
@@ -1105,7 +1028,49 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             </button>
           )}
 
-          <div className="relative">
+          {isImportingMedia && (
+            <span className="flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 whitespace-nowrap dark:bg-indigo-950/50 dark:text-indigo-300">
+              <RefreshCw className="h-3 w-3 animate-spin" />
+              <span>{importProgressLabel || 'Importing...'}</span>
+            </span>
+          )}
+        </div>
+
+        <div ref={toolbarMenusRef} className="flex shrink-0 flex-nowrap items-center justify-end gap-1.5 sm:gap-2">
+          {isDirty && (
+            <button
+              type="button"
+              onClick={onRequestDiscard}
+              disabled={isSaving}
+              title="Discard unsaved local edits"
+              aria-label="Discard unsaved local edits"
+              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Discard</span>
+            </button>
+          )}
+
+          {(!autosaveEnabled || saveStatus === 'error') && (
+            <button
+              type="button"
+              onClick={triggerSave}
+              disabled={isSaving || (!isDirty && saveStatus !== 'error')}
+              title={saveErrorMessage ?? 'Save note to Google Drive'}
+              className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3 ${
+                isDirty || saveStatus === 'error'
+                  ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                  : 'border border-slate-200 bg-slate-50 text-slate-400 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-500'
+              }`}
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>
+                {saveStatus === 'error' ? 'Retry' : isSaving ? 'Saving...' : 'Save'}
+              </span>
+            </button>
+          )}
+
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -1113,7 +1078,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                 setPenMenuOpen((prev) => !prev);
               }}
               aria-expanded={penMenuOpen}
-              className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+              className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap sm:gap-2 sm:px-3"
               title="Adjust handwriting and stroke width"
             >
               <PenTool className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
@@ -1262,62 +1227,21 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             )}
           </div>
 
-          {hasDesktopStylePanel && (
-            <button
-              type="button"
-              onClick={() => {
-                if (stylePanelHidden) {
-                  stylePanelPinnedRef.current = true;
-                  setStylePanelPinned(true);
-                  stylePanelHiddenRef.current = false;
-                  setStylePanelHidden(false);
-                } else {
-                  stylePanelPinnedRef.current = false;
-                  setStylePanelPinned(false);
-                  stylePanelHiddenRef.current = true;
-                  setStylePanelHidden(true);
-                }
-              }}
-              aria-pressed={!stylePanelHidden}
-              title={
-                stylePanelHidden
-                  ? 'Keep Excalidraw left style panel visible while writing'
-                  : 'Hide Excalidraw left style panel'
+          <input
+            ref={mediaInputRef}
+            type="file"
+            accept=".pdf,image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                void handleImportMediaIntoNote(e.target.files);
+                e.target.value = '';
               }
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                stylePanelHidden
-                  ? 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
-                  : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-300'
-              }`}
-            >
-              {stylePanelHidden ? (
-                <Palette className="h-3.5 w-3.5" />
-              ) : (
-                <PanelLeftClose className="h-3.5 w-3.5" />
-              )}
-              <span className="hidden sm:inline">
-                {stylePanelHidden ? 'Show styles' : 'Hide styles'}
-              </span>
-            </button>
-          )}
+            }}
+          />
 
-          {(!autosaveEnabled || saveStatus === 'error') && (
-            <button
-              type="button"
-              onClick={triggerSave}
-              disabled={isSaving || (!isDirty && saveStatus !== 'error')}
-              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                isDirty || saveStatus === 'error'
-                  ? 'bg-indigo-600 text-white hover:bg-indigo-700'
-                  : 'border border-slate-200 bg-slate-50 text-slate-400 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-500'
-              }`}
-            >
-              <Save className="h-3.5 w-3.5" />
-              <span>{saveStatus === 'error' ? 'Retry save' : isSaving ? 'Saving...' : 'Save to Drive'}</span>
-            </button>
-          )}
-
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -1325,15 +1249,108 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                 setMoreMenuOpen((prev) => !prev);
               }}
               aria-expanded={moreMenuOpen}
-              aria-label="Autosave and export menu"
-              title="Autosave & Export options"
+              aria-label="Note actions, autosave, and export menu"
+              title="Page tools, Autosave & Export"
               className="flex items-center justify-center rounded-lg border border-slate-200 p-1.5 text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <Menu className="h-4 w-4" />
             </button>
 
             {moreMenuOpen && (
-              <div className="absolute right-0 top-9 z-40 w-56 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+              <div className="absolute right-0 top-9 z-40 w-64 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                <div className="rounded-lg bg-slate-50 px-2.5 py-2 dark:bg-slate-800/60">
+                  <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    {note.displayName}
+                  </div>
+                  <div
+                    className={`mt-0.5 flex items-center gap-1.5 text-[11px] ${
+                      saveStatus === 'error'
+                        ? 'font-medium text-rose-600 dark:text-rose-400'
+                        : isSaving
+                        ? 'text-indigo-600 dark:text-indigo-400'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {isSaving && <RefreshCw className="h-3 w-3 animate-spin" />}
+                    {!isSaving && !isDirty && saveStatus !== 'error' && (
+                      <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span className="truncate">
+                      {saveStatus === 'error'
+                        ? saveErrorMessage || 'Save failed'
+                        : isSaving
+                        ? 'Saving to Google Drive...'
+                        : isDirty
+                        ? autosaveEnabled
+                          ? 'Pending autosave...'
+                          : 'Unsaved local edits'
+                        : 'Saved to Google Drive'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    handleAppendPage();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <FilePlus2 className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>Add Lined Page</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isImportingMedia}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    mediaInputRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <ImagePlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>{isImportingMedia ? (importProgressLabel || 'Importing...') : 'Import PDF / Image'}</span>
+                </button>
+
+                {hasDesktopStylePanel && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (stylePanelHidden) {
+                        stylePanelPinnedRef.current = true;
+                        setStylePanelPinned(true);
+                        stylePanelHiddenRef.current = false;
+                        setStylePanelHidden(false);
+                      } else {
+                        stylePanelPinnedRef.current = false;
+                        setStylePanelPinned(false);
+                        stylePanelHiddenRef.current = true;
+                        setStylePanelHidden(true);
+                      }
+                      setMoreMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    {stylePanelHidden ? (
+                      <>
+                        <Palette className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                        <span>Show Styles Panel</span>
+                      </>
+                    ) : (
+                      <>
+                        <PanelLeftClose className="h-3.5 w-3.5 text-slate-400" />
+                        <span>Hide Styles Panel</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
+                <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
                 <div className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2">
                   <div>
                     <div className="text-xs font-medium text-slate-800 dark:text-slate-100">

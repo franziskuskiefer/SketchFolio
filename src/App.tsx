@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   ChevronRight,
   LogOut,
   Moon,
@@ -662,7 +663,7 @@ export default function App() {
   );
 
   const handleSaveNoteNow = useCallback(
-    (noteId: string, serializedJson: string, elementsCount: number) => {
+    (noteId: string, serializedJson: string, elementsCount: number, sceneVersion?: number) => {
       clearNoteAutosaveTimer(noteId);
       conflictNoteIdsRef.current.delete(noteId);
       const currentDraft = latestDraftsRef.current[noteId];
@@ -670,7 +671,7 @@ export default function App() {
         noteId,
         serializedJson,
         elementsCount,
-        sceneVersion: currentDraft?.sceneVersion ?? Date.now(),
+        sceneVersion: sceneVersion ?? currentDraft?.sceneVersion ?? Date.now(),
       };
       latestDraftsRef.current[noteId] = draftToSave;
       void savePendingDraftBackup(draftToSave);
@@ -1465,16 +1466,21 @@ export default function App() {
     !activeNote && selectedContainerId && selectedContainerId !== rootFolderId
       ? items[selectedContainerId] ?? null
       : null;
+  const activeSaveStatus: NoteSaveStatus = activeNote
+    ? (saveStatusByNote[activeNote.id] ?? 'idle')
+    : 'idle';
+  const activeIsDirty = Boolean(activeNote && drafts[activeNote.id]);
+  const activeSaveError = activeNote ? (saveErrorByNote[activeNote.id] ?? null) : null;
 
   return (
     <div className="fixed inset-0 flex flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <header className="relative z-30 flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-slate-200 bg-white px-3 py-2 sm:px-4 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
+      <header className="relative z-30 flex h-14 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 sm:gap-3 sm:px-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
           <button
             type="button"
             onClick={() => setSidebarOpen((prev) => !prev)}
             aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="shrink-0 rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             {sidebarOpen ? (
               <PanelLeftClose className="h-4 w-4" />
@@ -1486,10 +1492,19 @@ export default function App() {
           <button
             type="button"
             onClick={() => handleSelectContainer(rootFolderId)}
-            className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 dark:text-slate-100"
+            className="font-display text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 sm:text-base dark:text-slate-100"
           >
             SketchFolio
           </button>
+
+          {(activeNote || activeContainer) && (
+            <div className="flex min-w-0 items-center gap-1 text-xs md:hidden">
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              <span className="truncate font-medium text-slate-800 dark:text-slate-100">
+                {activeNote ? activeNote.displayName : activeContainer?.displayName}
+              </span>
+            </div>
+          )}
 
           {breadcrumbs.length > 0 && (
             <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-1 text-xs md:flex">
@@ -1515,7 +1530,65 @@ export default function App() {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex shrink-0 flex-nowrap items-center gap-1.5 sm:gap-2">
+          {activeNote && (
+            activeSaveStatus === 'error' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const pending = latestDraftsRef.current[activeNote.id];
+                  conflictNoteIdsRef.current.delete(activeNote.id);
+                  if (pending) {
+                    void performSaveNote(activeNote.id, pending);
+                  } else {
+                    void handleManualSync();
+                  }
+                }}
+                title={activeSaveError ?? 'Drive save failed — click to retry'}
+                className="flex shrink-0 items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-100 whitespace-nowrap dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">Save failed</span>
+              </button>
+            ) : (
+              <div
+                title={
+                  activeSaveStatus === 'saving'
+                    ? 'Saving to Google Drive...'
+                    : activeIsDirty
+                    ? autosaveEnabled
+                      ? 'Pending autosave to Google Drive'
+                      : 'Unsaved local edits'
+                    : 'Saved to Google Drive'
+                }
+                className={`flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-xs whitespace-nowrap sm:px-2 ${
+                  activeSaveStatus === 'saving'
+                    ? 'text-indigo-600 dark:text-indigo-400'
+                    : activeIsDirty
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {activeSaveStatus === 'saving' ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />
+                ) : activeIsDirty ? (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+                ) : (
+                  <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                )}
+                <span className="hidden lg:inline">
+                  {activeSaveStatus === 'saving'
+                    ? 'Saving...'
+                    : activeIsDirty
+                    ? autosaveEnabled
+                      ? 'Pending...'
+                      : 'Unsaved'
+                    : 'Saved'}
+                </span>
+              </div>
+            )
+          )}
+
           <PWAUpdateButton onBeforeRefresh={handleFlushDraftsBeforeRefresh} />
           <PWAInstallButton />
 
@@ -1525,7 +1598,7 @@ export default function App() {
             disabled={isSyncing}
             title="Sync with Google Drive"
             aria-label="Sync with Google Drive"
-            className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+            className="flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap sm:px-3"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
             <span className="hidden md:inline">Sync</span>
@@ -1535,25 +1608,28 @@ export default function App() {
             type="button"
             onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
             aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
-            className="rounded-lg border border-slate-200 p-1.5 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="shrink-0 rounded-lg border border-slate-200 p-1.5 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             {theme === 'light' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
           </button>
 
-          <div className="flex items-center gap-2 border-l border-slate-200 pl-2.5 dark:border-slate-800">
+          <div className="flex shrink-0 items-center gap-1.5 border-l border-slate-200 pl-2 sm:gap-2 sm:pl-2.5 dark:border-slate-800">
             {needsAuth ? (
               <button
                 type="button"
                 onClick={() => void handleLogin()}
                 disabled={isSigningIn}
-                className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-600 disabled:opacity-60 whitespace-nowrap"
+                className="flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-600 disabled:opacity-60 whitespace-nowrap sm:px-3"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${isSigningIn ? 'animate-spin' : ''}`} />
-                <span>{isSigningIn ? 'Reconnecting...' : 'Reconnect Drive'}</span>
+                <span className="sm:hidden">{isSigningIn ? '...' : 'Reconnect'}</span>
+                <span className="hidden sm:inline">
+                  {isSigningIn ? 'Reconnecting...' : 'Reconnect Drive'}
+                </span>
               </button>
             ) : (
               (user?.email || user?.displayName) && (
-                <span className="hidden max-w-[160px] truncate text-xs text-slate-600 lg:inline dark:text-slate-300">
+                <span className="hidden max-w-[160px] truncate text-xs text-slate-600 xl:inline dark:text-slate-300">
                   {user.email ?? user.displayName}
                 </span>
               )
@@ -1563,10 +1639,10 @@ export default function App() {
               onClick={() => void handleLogout()}
               title="Sign out"
               aria-label="Sign out"
-              className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 px-2 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap sm:px-2.5"
             >
               <LogOut className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Sign out</span>
+              <span className="hidden md:inline">Sign out</span>
             </button>
           </div>
         </div>
@@ -1674,8 +1750,8 @@ export default function App() {
                   });
                 }}
                 onDraftChange={handleDraftChange}
-                onSaveNow={(serializedJson, elementsCount) =>
-                  handleSaveNoteNow(activeNote.id, serializedJson, elementsCount)
+                onSaveNow={(serializedJson, elementsCount, sceneVersion) =>
+                  handleSaveNoteNow(activeNote.id, serializedJson, elementsCount, sceneVersion)
                 }
                 onRequestDiscard={() => {
                   setModal({ type: 'confirmDiscard', note: activeNote });
