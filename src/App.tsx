@@ -103,6 +103,11 @@ type ModalState =
 
 const SESSION_LOCATION_KEY = 'sketchfolio_active_view';
 
+function isWideLandscapeViewport(): boolean {
+  if (typeof window === 'undefined') return true;
+  return window.innerWidth >= 1024 && window.innerWidth > window.innerHeight;
+}
+
 export default function App() {
   const [user, setUser] = useState<GoogleUser | null>(() => getSavedUserHint());
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
@@ -118,7 +123,9 @@ export default function App() {
     return 'light';
   });
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [isWideLandscape, setIsWideLandscape] = useState<boolean>(() => isWideLandscapeViewport());
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => isWideLandscapeViewport());
+  const wasWideLandscapeRef = useRef<boolean>(isWideLandscape);
   const [rootFolderId, setRootFolderId] = useState<string>('');
   const [items, setItems] = useState<Record<string, WorkspaceItem>>({});
   const [isSyncing, setIsSyncing] = useState(false);
@@ -196,11 +203,23 @@ export default function App() {
         window.scrollTo(0, 0);
       }
     };
+    const handleViewportChange = () => {
+      const nextWideLandscape = isWideLandscapeViewport();
+      setIsWideLandscape(nextWideLandscape);
+      if (wasWideLandscapeRef.current && !nextWideLandscape) {
+        setSidebarOpen(false);
+      }
+      wasWideLandscapeRef.current = nextWideLandscape;
+    };
     window.addEventListener('scroll', resetViewportScroll, { passive: true });
     window.addEventListener('focusin', resetViewportScroll, { passive: true });
+    window.addEventListener('resize', handleViewportChange, { passive: true });
+    window.addEventListener('orientationchange', handleViewportChange, { passive: true });
     return () => {
       window.removeEventListener('scroll', resetViewportScroll);
       window.removeEventListener('focusin', resetViewportScroll);
+      window.removeEventListener('resize', handleViewportChange);
+      window.removeEventListener('orientationchange', handleViewportChange);
     };
   }, []);
 
@@ -727,6 +746,9 @@ export default function App() {
   }, []);
 
   const handleSelectNote = async (noteId: string) => {
+    if (!isWideLandscape) {
+      setSidebarOpen(false);
+    }
     if (activeNoteId && activeNoteId !== noteId) {
       flushPendingNote(activeNoteId);
     }
@@ -924,6 +946,9 @@ export default function App() {
         loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
         setNoteContents((prev) => ({ ...prev, [created.id]: json }));
         setActiveNoteId(created.id);
+        if (!isWideLandscape) {
+          setSidebarOpen(false);
+        }
       } else {
         created = await createDriveNotebook(
           token,
@@ -1059,6 +1084,9 @@ export default function App() {
       const refreshed = await listWorkspaceItems(token, rootFolderId);
       setItems(refreshed);
       setActiveNoteId(created.id);
+      if (!isWideLandscape) {
+        setSidebarOpen(false);
+      }
       setModal({ type: 'none' });
     } catch (err) {
       handleDriveFailure(err);
@@ -1147,6 +1175,9 @@ export default function App() {
       const refreshed = await listWorkspaceItems(token, rootFolderId);
       setItems(refreshed);
       setActiveNoteId(created.id);
+      if (!isWideLandscape) {
+        setSidebarOpen(false);
+      }
       setModal({ type: 'none' });
     } catch (err) {
       handleDriveFailure(err);
@@ -1681,34 +1712,51 @@ export default function App() {
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen && (
-          <SidebarTree
-            rootFolderId={rootFolderId}
-            items={items}
-            activeNoteId={activeNoteId}
-            selectedContainerId={selectedContainerId || rootFolderId}
-            dirtyNoteIds={dirtyNoteIds}
-            isLoading={isSyncing && Object.keys(items).length === 0}
-            isImporting={isImportingFiles}
-            importProgressLabel={importProgressLabel}
-            onSelectNote={(noteId) => void handleSelectNote(noteId)}
-            onSelectContainer={handleSelectContainer}
-            onOpenCreate={(kind, parentId) =>
-              setModal({ type: 'create', kind, parentId: parentId || rootFolderId })
-            }
-            onOpenRename={(item) => setModal({ type: 'rename', item })}
-            onOpenMove={(item) => setModal({ type: 'move', item })}
-            onDuplicateNote={(item) => setModal({ type: 'confirmDuplicate', note: item })}
-            onRequestDelete={(item) =>
-              setModal({
-                type: 'confirmDelete',
-                item,
-                descendantCount: countAllDescendants(item.id),
-              })
-            }
-            onImportFiles={(files, parentId) => void handleImportFiles(files, parentId)}
-          />
+          <>
+            {!isWideLandscape && (
+              <div
+                className="absolute inset-0 z-10 bg-slate-950/25 backdrop-blur-[1px]"
+                onClick={() => setSidebarOpen(false)}
+                aria-hidden="true"
+              />
+            )}
+            <div
+              className={
+                isWideLandscape
+                  ? 'contents'
+                  : 'absolute inset-y-0 left-0 z-20 flex shadow-xl'
+              }
+            >
+              <SidebarTree
+                rootFolderId={rootFolderId}
+                items={items}
+                activeNoteId={activeNoteId}
+                selectedContainerId={selectedContainerId || rootFolderId}
+                dirtyNoteIds={dirtyNoteIds}
+                isLoading={isSyncing && Object.keys(items).length === 0}
+                isImporting={isImportingFiles}
+                importProgressLabel={importProgressLabel}
+                onSelectNote={(noteId) => void handleSelectNote(noteId)}
+                onSelectContainer={handleSelectContainer}
+                onOpenCreate={(kind, parentId) =>
+                  setModal({ type: 'create', kind, parentId: parentId || rootFolderId })
+                }
+                onOpenRename={(item) => setModal({ type: 'rename', item })}
+                onOpenMove={(item) => setModal({ type: 'move', item })}
+                onDuplicateNote={(item) => setModal({ type: 'confirmDuplicate', note: item })}
+                onRequestDelete={(item) =>
+                  setModal({
+                    type: 'confirmDelete',
+                    item,
+                    descendantCount: countAllDescendants(item.id),
+                  })
+                }
+                onImportFiles={(files, parentId) => void handleImportFiles(files, parentId)}
+              />
+            </div>
+          </>
         )}
 
         <main className="relative z-0 min-w-0 flex-1 overflow-hidden">

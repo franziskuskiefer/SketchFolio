@@ -51,6 +51,7 @@ export type NoteSaveStatus = 'idle' | 'pending' | 'saving' | 'saved' | 'error';
 const PEN_WIDTH_STORAGE_KEY = 'sketchfolio_pen_width';
 const ONE_FINGER_PAN_STORAGE_KEY = 'sketchfolio_pen_one_finger_pan';
 const AUTO_HIDE_PANEL_STORAGE_KEY = 'sketchfolio_auto_hide_style_panel';
+const SPEN_BUTTON_ERASER_STORAGE_KEY = 'sketchfolio_spen_button_eraser';
 const DEFAULT_PEN_WIDTH = 0.4;
 const PEN_WIDTH_PRESETS = [
   { label: '0.25', title: 'Ultra fine nib (~1.1px)', value: 0.25 },
@@ -159,6 +160,16 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     return true;
   });
 
+  const [spenButtonEraser, setSpenButtonEraser] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem(SPEN_BUTTON_ERASER_STORAGE_KEY);
+      if (saved === 'false') return false;
+    }
+    return true;
+  });
+  const [spenProbeActive, setSpenProbeActive] = useState<boolean>(false);
+  const [spenProbeResult, setSpenProbeResult] = useState<string | null>(null);
+
   const [stylePanelHidden, setStylePanelHidden] = useState<boolean>(false);
   const [stylePanelPinned, setStylePanelPinned] = useState<boolean>(false);
   const [hasDesktopStylePanel, setHasDesktopStylePanel] = useState<boolean>(false);
@@ -181,6 +192,9 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const autoHideStylePanelRef = useRef(autoHideStylePanel);
   autoHideStylePanelRef.current = autoHideStylePanel;
 
+  const spenButtonEraserRef = useRef(spenButtonEraser);
+  spenButtonEraserRef.current = spenButtonEraser;
+
   const stylePanelHiddenRef = useRef(stylePanelHidden);
   stylePanelHiddenRef.current = stylePanelHidden;
 
@@ -191,6 +205,15 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const activePenPointersRef = useRef<Set<number>>(new Set());
   const activeTouchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const lastPenUpAtRef = useRef(0);
+  const lastSpenBarrelAtRef = useRef(0);
+  const spenHoverPrevToolRef = useRef<AppState['activeTool']['type'] | null>(null);
+  const spenStrokeRestoreToolRef = useRef<AppState['activeTool']['type'] | null>(null);
+  const syntheticHoverStrokeRef = useRef<{
+    pointerId: number;
+    target: HTMLCanvasElement;
+  } | null>(null);
+  const hoverLeaveTimerRef = useRef<number | null>(null);
+  const repatchedPenEventsRef = useRef<WeakSet<Event>>(new WeakSet());
   const panStateRef = useRef<{
     pointerId: number;
     lastX: number;
@@ -224,6 +247,50 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   useEffect(() => {
     window.localStorage.setItem(AUTO_HIDE_PANEL_STORAGE_KEY, String(autoHideStylePanel));
   }, [autoHideStylePanel]);
+
+  useEffect(() => {
+    window.localStorage.setItem(SPEN_BUTTON_ERASER_STORAGE_KEY, String(spenButtonEraser));
+  }, [spenButtonEraser]);
+
+  useEffect(() => {
+    if (!spenProbeActive) return;
+    const recentLines: string[] = [];
+    let lastKey = '';
+    const pushLine = (key: string, line: string) => {
+      if (key === lastKey && recentLines.length > 0) {
+        recentLines[0] = line;
+      } else {
+        lastKey = key;
+        recentLines.unshift(line);
+        if (recentLines.length > 5) recentLines.pop();
+      }
+      setSpenProbeResult(recentLines.join('\n'));
+    };
+    const formatPointer = (e: PointerEvent) =>
+      `${e.type} (${e.pointerType || 'unknown'}) · b=${e.button} bs=${e.buttons} p=${e.pressure.toFixed(2)}`;
+    const handlePointer = (e: PointerEvent) => {
+      if (e.pointerType === 'touch' && e.type === 'pointermove') return;
+      if (e.pointerType === 'pen' || e.button !== 0 || (e.buttons & ~1) !== 0 || e.type === 'pointerdown') {
+        const key = `${e.type}:${e.button}:${e.buttons}:${e.pressure > 0 ? 1 : 0}`;
+        pushLine(key, formatPointer(e));
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      pushLine(`key:${e.code}`, `keydown · key=${e.key} code=${e.code}`);
+    };
+    window.addEventListener('pointerdown', handlePointer, { capture: true });
+    window.addEventListener('pointermove', handlePointer, { capture: true });
+    window.addEventListener('pointerup', handlePointer, { capture: true });
+    window.addEventListener('pointercancel', handlePointer, { capture: true });
+    window.addEventListener('keydown', handleKey, { capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', handlePointer, { capture: true });
+      window.removeEventListener('pointermove', handlePointer, { capture: true });
+      window.removeEventListener('pointerup', handlePointer, { capture: true });
+      window.removeEventListener('pointercancel', handlePointer, { capture: true });
+      window.removeEventListener('keydown', handleKey, { capture: true });
+    };
+  }, [spenProbeActive]);
 
   const syncDesktopStylePanelPresence = useCallback(() => {
     const wrapper = canvasWrapperRef.current;
@@ -289,8 +356,124 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       });
     };
 
+    const clearHoverLeaveTimer = () => {
+      if (hoverLeaveTimerRef.current !== null) {
+        window.clearTimeout(hoverLeaveTimerRef.current);
+        hoverLeaveTimerRef.current = null;
+      }
+    };
+
+    const scheduleRestoreAfterStroke = () => {
+      if (spenStrokeRestoreToolRef.current && activePenPointersRef.current.size === 0) {
+        const restoreTool = spenStrokeRestoreToolRef.current;
+        spenStrokeRestoreToolRef.current = null;
+        window.requestAnimationFrame(() => {
+          const api = excalidrawAPIRef.current;
+          if (!api) return;
+          if (restoreTool !== 'custom' && api.getAppState().activeTool.type === 'eraser') {
+            api.setActiveTool({ type: restoreTool });
+          }
+        });
+      }
+    };
+
+    const dispatchSyntheticEraserDown = (
+      target: HTMLCanvasElement,
+      e: PointerEvent,
+      guardPointerCapture: boolean
+    ) => {
+      const syntheticDown = new PointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: window,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        screenX: e.screenX,
+        screenY: e.screenY,
+        ctrlKey: e.ctrlKey,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey,
+        button: 5,
+        buttons: 32,
+        pointerId: e.pointerId,
+        width: e.width,
+        height: e.height,
+        pressure: e.pressure,
+        tangentialPressure: e.tangentialPressure,
+        tiltX: e.tiltX,
+        tiltY: e.tiltY,
+        twist: e.twist,
+        pointerType: e.pointerType,
+        isPrimary: e.isPrimary,
+      });
+      repatchedPenEventsRef.current.add(syntheticDown);
+      if (!guardPointerCapture) {
+        target.dispatchEvent(syntheticDown);
+        return;
+      }
+      const hasOwnCapture = Object.prototype.hasOwnProperty.call(target, 'setPointerCapture');
+      const origSetPointerCapture = target.setPointerCapture;
+      target.setPointerCapture = (id: number) => {
+        try {
+          origSetPointerCapture.call(target, id);
+        } catch {
+          // Ignore NotFoundError if browser has not marked hover pointerId as captured
+        }
+      };
+      try {
+        target.dispatchEvent(syntheticDown);
+      } finally {
+        if (hasOwnCapture) {
+          target.setPointerCapture = origSetPointerCapture;
+        } else {
+          delete (target as { setPointerCapture?: unknown }).setPointerCapture;
+        }
+      }
+    };
+
+    const dispatchSyntheticEraserUp = (target: HTMLCanvasElement, e: PointerEvent) => {
+      const syntheticUp = new PointerEvent('pointerup', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: window,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        screenX: e.screenX,
+        screenY: e.screenY,
+        ctrlKey: e.ctrlKey,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey,
+        button: 0,
+        buttons: 0,
+        pointerId: e.pointerId,
+        width: e.width,
+        height: e.height,
+        pressure: 0,
+        tangentialPressure: e.tangentialPressure,
+        tiltX: e.tiltX,
+        tiltY: e.tiltY,
+        twist: e.twist,
+        pointerType: e.pointerType,
+        isPrimary: e.isPrimary,
+      });
+      repatchedPenEventsRef.current.add(syntheticUp);
+      target.dispatchEvent(syntheticUp);
+    };
+
+    const handleWindowPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'pen') {
+        clearHoverLeaveTimer();
+        activePenPointersRef.current.add(e.pointerId);
+      }
+    };
+
     const handleWrapperPointerDown = (e: PointerEvent) => {
       if (e.pointerType === 'pen') {
+        clearHoverLeaveTimer();
         activePenPointersRef.current.add(e.pointerId);
         resetPanGesture();
         if (
@@ -301,6 +484,44 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         ) {
           stylePanelHiddenRef.current = true;
           setStylePanelHidden(true);
+        }
+
+        if (
+          spenButtonEraserRef.current &&
+          !repatchedPenEventsRef.current.has(e) &&
+          e.target instanceof HTMLCanvasElement
+        ) {
+          const isExplicitBarrelOrEraser =
+            e.button === 2 ||
+            e.button === 5 ||
+            (e.buttons & 2) !== 0 ||
+            (e.buttons & 32) !== 0;
+          const isHoverButtonActive = Boolean(spenHoverPrevToolRef.current);
+
+          const api = excalidrawAPIRef.current;
+
+          if (isExplicitBarrelOrEraser || isHoverButtonActive) {
+            lastSpenBarrelAtRef.current = Date.now();
+            if (spenHoverPrevToolRef.current) {
+              spenStrokeRestoreToolRef.current = spenHoverPrevToolRef.current;
+              spenHoverPrevToolRef.current = null;
+            } else if (!spenStrokeRestoreToolRef.current && api) {
+              const currentTool = api.getAppState().activeTool.type;
+              if (currentTool !== 'eraser' && currentTool !== 'custom') {
+                spenStrokeRestoreToolRef.current = currentTool;
+              }
+            }
+
+            const needsNormalizedButton =
+              (e.button !== 0 && e.button !== 5) ||
+              (e.button !== 5 && (!api || api.getAppState().activeTool.type !== 'eraser'));
+
+            if (needsNormalizedButton) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+              dispatchSyntheticEraserDown(e.target, e, false);
+            }
+          }
         }
         return;
       }
@@ -341,6 +562,101 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     };
 
     const handleWindowPointerMove = (e: PointerEvent) => {
+      if (e.pointerType === 'pen') {
+        clearHoverLeaveTimer();
+
+        if (syntheticHoverStrokeRef.current?.pointerId === e.pointerId) {
+          if (e.pressure === 0 || e.buttons === 0) {
+            const { target } = syntheticHoverStrokeRef.current;
+            syntheticHoverStrokeRef.current = null;
+            activePenPointersRef.current.delete(e.pointerId);
+            lastPenUpAtRef.current = Date.now();
+            dispatchSyntheticEraserUp(target, e);
+            scheduleRestoreAfterStroke();
+          }
+          return;
+        }
+
+        if (e.buttons === 0 && activePenPointersRef.current.has(e.pointerId)) {
+          activePenPointersRef.current.delete(e.pointerId);
+        }
+        if (!spenButtonEraserRef.current) return;
+        const isContact = activePenPointersRef.current.size > 0;
+        const isExplicitBarrelOrEraser = (e.buttons & 2) !== 0 || (e.buttons & 32) !== 0;
+        // Android Chrome often reports S Pen barrel button while hovering as buttons=1 (without pointerdown)
+        const isHoverButton = !isContact && ((e.buttons & 1) !== 0 || isExplicitBarrelOrEraser);
+
+        if (isExplicitBarrelOrEraser || isHoverButton) {
+          lastSpenBarrelAtRef.current = Date.now();
+        }
+
+        const api = excalidrawAPIRef.current;
+        if (!api) return;
+
+        if (isContact) {
+          if (isExplicitBarrelOrEraser) {
+            const appState = api.getAppState();
+            const currentTool = appState.activeTool.type;
+            if (
+              !appState.viewModeEnabled &&
+              !appState.editingTextElement &&
+              currentTool !== 'eraser' &&
+              currentTool !== 'custom'
+            ) {
+              spenStrokeRestoreToolRef.current = currentTool;
+              api.setActiveTool({ type: 'eraser' });
+            }
+          }
+          return;
+        }
+
+        // If tip touched screen while hover button held without browser emitting pointerdown
+        if (isHoverButton && e.pressure > 0 && (spenHoverPrevToolRef.current || api.getAppState().activeTool.type === 'eraser')) {
+          const canvasTarget =
+            e.target instanceof HTMLCanvasElement
+              ? e.target
+              : (wrapper.querySelector('canvas.excalidraw__canvas.interactive') as HTMLCanvasElement | null);
+          if (canvasTarget && wrapper.contains(canvasTarget)) {
+            if (spenHoverPrevToolRef.current) {
+              spenStrokeRestoreToolRef.current = spenHoverPrevToolRef.current;
+              spenHoverPrevToolRef.current = null;
+            } else if (!spenStrokeRestoreToolRef.current) {
+              const currentTool = api.getAppState().activeTool.type;
+              if (currentTool !== 'eraser' && currentTool !== 'custom') {
+                spenStrokeRestoreToolRef.current = currentTool;
+              }
+            }
+            activePenPointersRef.current.add(e.pointerId);
+            syntheticHoverStrokeRef.current = { pointerId: e.pointerId, target: canvasTarget };
+            dispatchSyntheticEraserDown(canvasTarget, e, true);
+            return;
+          }
+        }
+
+        if (isHoverButton) {
+          if (e.target instanceof Node && wrapper.contains(e.target)) {
+            const appState = api.getAppState();
+            const currentTool = appState.activeTool.type;
+            if (
+              !appState.viewModeEnabled &&
+              !appState.editingTextElement &&
+              currentTool !== 'eraser' &&
+              currentTool !== 'custom'
+            ) {
+              spenHoverPrevToolRef.current = currentTool;
+              api.setActiveTool({ type: 'eraser' });
+            }
+          }
+        } else if (spenHoverPrevToolRef.current) {
+          const restoreTool = spenHoverPrevToolRef.current;
+          spenHoverPrevToolRef.current = null;
+          if (restoreTool !== 'custom' && api.getAppState().activeTool.type === 'eraser') {
+            api.setActiveTool({ type: restoreTool });
+          }
+        }
+        return;
+      }
+
       if (e.pointerType !== 'touch') return;
       if (!activeTouchPointersRef.current.has(e.pointerId)) return;
 
@@ -376,10 +692,35 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       }
     };
 
+    const handleWrapperPointerLeave = (e: PointerEvent) => {
+      if (e.pointerType !== 'pen') return;
+      if (activePenPointersRef.current.size > 0) return;
+      if (!spenHoverPrevToolRef.current) return;
+      clearHoverLeaveTimer();
+      hoverLeaveTimerRef.current = window.setTimeout(() => {
+        hoverLeaveTimerRef.current = null;
+        if (activePenPointersRef.current.size > 0 || !spenHoverPrevToolRef.current) return;
+        const api = excalidrawAPIRef.current;
+        const restoreTool = spenHoverPrevToolRef.current;
+        spenHoverPrevToolRef.current = null;
+        if (api && restoreTool !== 'custom' && api.getAppState().activeTool.type === 'eraser') {
+          api.setActiveTool({ type: restoreTool });
+        }
+      }, 120);
+    };
+
     const handleWindowPointerEnd = (e: PointerEvent) => {
       if (e.pointerType === 'pen') {
+        clearHoverLeaveTimer();
+        if (
+          syntheticHoverStrokeRef.current?.pointerId === e.pointerId &&
+          !repatchedPenEventsRef.current.has(e)
+        ) {
+          syntheticHoverStrokeRef.current = null;
+        }
         activePenPointersRef.current.delete(e.pointerId);
         lastPenUpAtRef.current = Date.now();
+        scheduleRestoreAfterStroke();
         return;
       }
 
@@ -390,20 +731,53 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       }
     };
 
+    const handleWrapperContextMenu = (e: MouseEvent) => {
+      if (!spenButtonEraserRef.current) return;
+      const pointerType = (e as unknown as { pointerType?: string }).pointerType;
+      const recentBarrel = Date.now() - lastSpenBarrelAtRef.current < 800;
+      if (pointerType === 'pen' || recentBarrel || activePenPointersRef.current.size > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    const handleWrapperAuxClick = (e: MouseEvent) => {
+      if (!spenButtonEraserRef.current) return;
+      const pointerType = (e as unknown as { pointerType?: string }).pointerType;
+      const recentBarrel = Date.now() - lastSpenBarrelAtRef.current < 800;
+      if ((pointerType === 'pen' || recentBarrel) && (e.button === 2 || e.button === 5)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
     const handleWindowBlur = () => {
+      clearHoverLeaveTimer();
       activePenPointersRef.current.clear();
       activeTouchPointersRef.current.clear();
+      syntheticHoverStrokeRef.current = null;
+      spenHoverPrevToolRef.current = null;
+      spenStrokeRestoreToolRef.current = null;
       resetPanGesture();
     };
 
+    window.addEventListener('pointerdown', handleWindowPointerDown, { capture: true });
     wrapper.addEventListener('pointerdown', handleWrapperPointerDown, { capture: true });
+    wrapper.addEventListener('pointerleave', handleWrapperPointerLeave);
+    wrapper.addEventListener('contextmenu', handleWrapperContextMenu, { capture: true });
+    wrapper.addEventListener('auxclick', handleWrapperAuxClick, { capture: true });
     window.addEventListener('pointermove', handleWindowPointerMove, { capture: true });
     window.addEventListener('pointerup', handleWindowPointerEnd, { capture: true });
     window.addEventListener('pointercancel', handleWindowPointerEnd, { capture: true });
     window.addEventListener('blur', handleWindowBlur);
 
     return () => {
+      clearHoverLeaveTimer();
+      window.removeEventListener('pointerdown', handleWindowPointerDown, { capture: true });
       wrapper.removeEventListener('pointerdown', handleWrapperPointerDown, { capture: true });
+      wrapper.removeEventListener('pointerleave', handleWrapperPointerLeave);
+      wrapper.removeEventListener('contextmenu', handleWrapperContextMenu, { capture: true });
+      wrapper.removeEventListener('auxclick', handleWrapperAuxClick, { capture: true });
       window.removeEventListener('pointermove', handleWindowPointerMove, { capture: true });
       window.removeEventListener('pointerup', handleWindowPointerEnd, { capture: true });
       window.removeEventListener('pointercancel', handleWindowPointerEnd, { capture: true });
@@ -422,8 +796,15 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   }, [note.id, discardVersion]);
 
   useEffect(() => {
+    if (!penMenuOpen && spenProbeActive) {
+      setSpenProbeActive(false);
+    }
+  }, [penMenuOpen, spenProbeActive]);
+
+  useEffect(() => {
     if (!penMenuOpen && !moreMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
+      if (spenProbeActive) return;
       if (
         toolbarMenusRef.current &&
         !toolbarMenusRef.current.contains(event.target as Node)
@@ -434,7 +815,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     };
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
-  }, [penMenuOpen, moreMenuOpen]);
+  }, [penMenuOpen, moreMenuOpen, spenProbeActive]);
 
   const sourceJson = draft?.serializedJson ?? rawJson;
 
@@ -1174,6 +1555,59 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                       }`}
                     />
                   </button>
+                </div>
+
+                <div className="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                        S Pen button to erase
+                      </div>
+                      <div className="text-[10px] leading-snug text-slate-400">
+                        Hold stylus side button to switch to Eraser
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={spenButtonEraser}
+                      aria-label="Toggle S Pen side button to erase"
+                      onClick={() => setSpenButtonEraser((prev) => !prev)}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                        spenButtonEraser
+                          ? 'bg-indigo-600'
+                          : 'bg-slate-200 dark:bg-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                          spenButtonEraser ? 'translate-x-5' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSpenProbeActive((prev) => {
+                          const next = !prev;
+                          setSpenProbeResult(
+                            next ? 'Hover/touch with S Pen & press button...' : null
+                          );
+                          return next;
+                        });
+                      }}
+                      className="text-[10px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                    >
+                      {spenProbeActive ? 'Stop button test' : 'Test S Pen button'}
+                    </button>
+                  </div>
+                  {spenProbeActive && spenProbeResult && (
+                    <div className="mt-1 whitespace-pre-line rounded bg-slate-100 px-2 py-1 font-mono text-[10px] break-all text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                      {spenProbeResult}
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-3 dark:border-slate-800">
