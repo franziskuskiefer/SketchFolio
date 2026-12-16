@@ -169,6 +169,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   });
   const [spenProbeActive, setSpenProbeActive] = useState<boolean>(false);
   const [spenProbeResult, setSpenProbeResult] = useState<string | null>(null);
+  const [spenProbeCopied, setSpenProbeCopied] = useState<boolean>(false);
 
   const [stylePanelHidden, setStylePanelHidden] = useState<boolean>(false);
   const [stylePanelPinned, setStylePanelPinned] = useState<boolean>(false);
@@ -208,10 +209,9 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const lastSpenBarrelAtRef = useRef(0);
   const spenHoverPrevToolRef = useRef<AppState['activeTool']['type'] | null>(null);
   const spenStrokeRestoreToolRef = useRef<AppState['activeTool']['type'] | null>(null);
-  const syntheticHoverStrokeRef = useRef<{
-    pointerId: number;
-    target: HTMLCanvasElement;
-  } | null>(null);
+  const spenTogglePrevToolRef = useRef<AppState['activeTool']['type'] | null>(null);
+  const spenHoverButtonDownRef = useRef<boolean>(false);
+  const lastSpenToggleAtRef = useRef<number>(0);
   const hoverLeaveTimerRef = useRef<number | null>(null);
   const repatchedPenEventsRef = useRef<WeakSet<Event>>(new WeakSet());
   const panStateRef = useRef<{
@@ -262,16 +262,29 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       } else {
         lastKey = key;
         recentLines.unshift(line);
-        if (recentLines.length > 5) recentLines.pop();
+        if (recentLines.length > 8) recentLines.pop();
       }
       setSpenProbeResult(recentLines.join('\n'));
     };
-    const formatPointer = (e: PointerEvent) =>
-      `${e.type} (${e.pointerType || 'unknown'}) · b=${e.button} bs=${e.buttons} p=${e.pressure.toFixed(2)}`;
+    const formatPointer = (e: PointerEvent) => {
+      const syn = repatchedPenEventsRef.current.has(e) ? '[syn] ' : '';
+      const tool = excalidrawAPIRef.current?.getAppState().activeTool.type ?? '?';
+      const tgt = e.target instanceof Element ? e.target.tagName.toLowerCase() : '?';
+      return `${syn}${e.type}(${e.pointerType || '?'}) b=${e.button} bs=${e.buttons} p=${e.pressure.toFixed(2)} tool=${tool} <${tgt}>`;
+    };
     const handlePointer = (e: PointerEvent) => {
       if (e.pointerType === 'touch' && e.type === 'pointermove') return;
-      if (e.pointerType === 'pen' || e.button !== 0 || (e.buttons & ~1) !== 0 || e.type === 'pointerdown') {
-        const key = `${e.type}:${e.button}:${e.buttons}:${e.pressure > 0 ? 1 : 0}`;
+      if (
+        e.pointerType === 'pen' ||
+        e.button !== 0 ||
+        (e.buttons & ~1) !== 0 ||
+        e.type === 'pointerdown' ||
+        e.type === 'pointerup' ||
+        e.type === 'pointercancel'
+      ) {
+        const syn = repatchedPenEventsRef.current.has(e) ? 1 : 0;
+        const tool = excalidrawAPIRef.current?.getAppState().activeTool.type ?? '?';
+        const key = `${syn}:${e.type}:${e.pointerType}:${e.button}:${e.buttons}:${e.pressure > 0 ? 1 : 0}:${tool}`;
         pushLine(key, formatPointer(e));
       }
     };
@@ -433,37 +446,6 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       }
     };
 
-    const dispatchSyntheticEraserUp = (target: HTMLCanvasElement, e: PointerEvent) => {
-      const syntheticUp = new PointerEvent('pointerup', {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-        view: window,
-        clientX: e.clientX,
-        clientY: e.clientY,
-        screenX: e.screenX,
-        screenY: e.screenY,
-        ctrlKey: e.ctrlKey,
-        shiftKey: e.shiftKey,
-        altKey: e.altKey,
-        metaKey: e.metaKey,
-        button: 0,
-        buttons: 0,
-        pointerId: e.pointerId,
-        width: e.width,
-        height: e.height,
-        pressure: 0,
-        tangentialPressure: e.tangentialPressure,
-        tiltX: e.tiltX,
-        tiltY: e.tiltY,
-        twist: e.twist,
-        pointerType: e.pointerType,
-        isPrimary: e.isPrimary,
-      });
-      repatchedPenEventsRef.current.add(syntheticUp);
-      target.dispatchEvent(syntheticUp);
-    };
-
     const handleWindowPointerDown = (e: PointerEvent) => {
       if (e.pointerType === 'pen') {
         clearHoverLeaveTimer();
@@ -565,28 +547,15 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       if (e.pointerType === 'pen') {
         clearHoverLeaveTimer();
 
-        if (syntheticHoverStrokeRef.current?.pointerId === e.pointerId) {
-          if (e.pressure === 0 || e.buttons === 0) {
-            const { target } = syntheticHoverStrokeRef.current;
-            syntheticHoverStrokeRef.current = null;
-            activePenPointersRef.current.delete(e.pointerId);
-            lastPenUpAtRef.current = Date.now();
-            dispatchSyntheticEraserUp(target, e);
-            scheduleRestoreAfterStroke();
-          }
-          return;
-        }
-
         if (e.buttons === 0 && activePenPointersRef.current.has(e.pointerId)) {
           activePenPointersRef.current.delete(e.pointerId);
         }
         if (!spenButtonEraserRef.current) return;
         const isContact = activePenPointersRef.current.size > 0;
         const isExplicitBarrelOrEraser = (e.buttons & 2) !== 0 || (e.buttons & 32) !== 0;
-        // Android Chrome often reports S Pen barrel button while hovering as buttons=1 (without pointerdown)
-        const isHoverButton = !isContact && ((e.buttons & 1) !== 0 || isExplicitBarrelOrEraser);
+        const isHoverOnlyPrimaryButton = !isContact && !isExplicitBarrelOrEraser && (e.buttons & 1) !== 0;
 
-        if (isExplicitBarrelOrEraser || isHoverButton) {
+        if (isExplicitBarrelOrEraser || isHoverOnlyPrimaryButton) {
           lastSpenBarrelAtRef.current = Date.now();
         }
 
@@ -594,6 +563,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         if (!api) return;
 
         if (isContact) {
+          spenHoverButtonDownRef.current = false;
           if (isExplicitBarrelOrEraser) {
             const appState = api.getAppState();
             const currentTool = appState.activeTool.type;
@@ -610,30 +580,9 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           return;
         }
 
-        // If tip touched screen while hover button held without browser emitting pointerdown
-        if (isHoverButton && e.pressure > 0 && (spenHoverPrevToolRef.current || api.getAppState().activeTool.type === 'eraser')) {
-          const canvasTarget =
-            e.target instanceof HTMLCanvasElement
-              ? e.target
-              : (wrapper.querySelector('canvas.excalidraw__canvas.interactive') as HTMLCanvasElement | null);
-          if (canvasTarget && wrapper.contains(canvasTarget)) {
-            if (spenHoverPrevToolRef.current) {
-              spenStrokeRestoreToolRef.current = spenHoverPrevToolRef.current;
-              spenHoverPrevToolRef.current = null;
-            } else if (!spenStrokeRestoreToolRef.current) {
-              const currentTool = api.getAppState().activeTool.type;
-              if (currentTool !== 'eraser' && currentTool !== 'custom') {
-                spenStrokeRestoreToolRef.current = currentTool;
-              }
-            }
-            activePenPointersRef.current.add(e.pointerId);
-            syntheticHoverStrokeRef.current = { pointerId: e.pointerId, target: canvasTarget };
-            dispatchSyntheticEraserDown(canvasTarget, e, true);
-            return;
-          }
-        }
-
-        if (isHoverButton) {
+        // Standard stylus barrel button (buttons & 2 or 32): hold-to-erase while hovering
+        if (isExplicitBarrelOrEraser) {
+          spenHoverButtonDownRef.current = false;
           if (e.target instanceof Node && wrapper.contains(e.target)) {
             const appState = api.getAppState();
             const currentTool = appState.activeTool.type;
@@ -647,7 +596,47 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
               api.setActiveTool({ type: 'eraser' });
             }
           }
-        } else if (spenHoverPrevToolRef.current) {
+          return;
+        }
+
+        // Android Chrome S Pen hover button (reports buttons=1 while hovering and blocks touch while held):
+        // toggle between Eraser and Pen on rising edge so the user can erase with normal tip contact.
+        if (isHoverOnlyPrimaryButton) {
+          const wasDown = spenHoverButtonDownRef.current;
+          spenHoverButtonDownRef.current = true;
+          const now = Date.now();
+          if (
+            !wasDown &&
+            now - lastPenUpAtRef.current > 180 &&
+            now - lastSpenToggleAtRef.current > 250 &&
+            e.target instanceof Node &&
+            wrapper.contains(e.target)
+          ) {
+            const appState = api.getAppState();
+            if (!appState.viewModeEnabled && !appState.editingTextElement) {
+              const currentTool = appState.activeTool.type;
+              if (currentTool === 'eraser') {
+                const restoreTool =
+                  spenTogglePrevToolRef.current &&
+                  spenTogglePrevToolRef.current !== 'eraser' &&
+                  spenTogglePrevToolRef.current !== 'custom'
+                    ? spenTogglePrevToolRef.current
+                    : 'freedraw';
+                spenTogglePrevToolRef.current = null;
+                api.setActiveTool({ type: restoreTool });
+                lastSpenToggleAtRef.current = now;
+              } else if (currentTool !== 'custom') {
+                spenTogglePrevToolRef.current = currentTool;
+                api.setActiveTool({ type: 'eraser' });
+                lastSpenToggleAtRef.current = now;
+              }
+            }
+          }
+          return;
+        }
+
+        spenHoverButtonDownRef.current = false;
+        if (spenHoverPrevToolRef.current) {
           const restoreTool = spenHoverPrevToolRef.current;
           spenHoverPrevToolRef.current = null;
           if (restoreTool !== 'custom' && api.getAppState().activeTool.type === 'eraser') {
@@ -694,6 +683,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
     const handleWrapperPointerLeave = (e: PointerEvent) => {
       if (e.pointerType !== 'pen') return;
+      spenHoverButtonDownRef.current = false;
       if (activePenPointersRef.current.size > 0) return;
       if (!spenHoverPrevToolRef.current) return;
       clearHoverLeaveTimer();
@@ -712,12 +702,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     const handleWindowPointerEnd = (e: PointerEvent) => {
       if (e.pointerType === 'pen') {
         clearHoverLeaveTimer();
-        if (
-          syntheticHoverStrokeRef.current?.pointerId === e.pointerId &&
-          !repatchedPenEventsRef.current.has(e)
-        ) {
-          syntheticHoverStrokeRef.current = null;
-        }
+        spenHoverButtonDownRef.current = false;
         activePenPointersRef.current.delete(e.pointerId);
         lastPenUpAtRef.current = Date.now();
         scheduleRestoreAfterStroke();
@@ -755,7 +740,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       clearHoverLeaveTimer();
       activePenPointersRef.current.clear();
       activeTouchPointersRef.current.clear();
-      syntheticHoverStrokeRef.current = null;
+      spenHoverButtonDownRef.current = false;
       spenHoverPrevToolRef.current = null;
       spenStrokeRestoreToolRef.current = null;
       resetPanGesture();
@@ -1564,7 +1549,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                         S Pen button to erase
                       </div>
                       <div className="text-[10px] leading-snug text-slate-400">
-                        Hold stylus side button to switch to Eraser
+                        Press side button while hovering to toggle Eraser
                       </div>
                     </div>
                     <button
@@ -1590,6 +1575,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        setSpenProbeCopied(false);
                         setSpenProbeActive((prev) => {
                           const next = !prev;
                           setSpenProbeResult(
@@ -1602,9 +1588,44 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                     >
                       {spenProbeActive ? 'Stop button test' : 'Test S Pen button'}
                     </button>
+                    {spenProbeActive && spenProbeResult && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const text = spenProbeResult;
+                          if (!text) return;
+                          const markCopied = () => {
+                            setSpenProbeCopied(true);
+                            window.setTimeout(() => setSpenProbeCopied(false), 1800);
+                          };
+                          const fallbackCopy = () => {
+                            const ta = document.createElement('textarea');
+                            ta.value = text;
+                            ta.style.position = 'fixed';
+                            ta.style.opacity = '0';
+                            document.body.appendChild(ta);
+                            ta.select();
+                            document.execCommand('copy');
+                            document.body.removeChild(ta);
+                            markCopied();
+                          };
+                          if (navigator.clipboard?.writeText) {
+                            navigator.clipboard
+                              .writeText(text)
+                              .then(markCopied)
+                              .catch(fallbackCopy);
+                          } else {
+                            fallbackCopy();
+                          }
+                        }}
+                        className="rounded border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        {spenProbeCopied ? 'Copied!' : 'Copy log'}
+                      </button>
+                    )}
                   </div>
                   {spenProbeActive && spenProbeResult && (
-                    <div className="mt-1 whitespace-pre-line rounded bg-slate-100 px-2 py-1 font-mono text-[10px] break-all text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                    <div className="mt-1 max-h-32 select-text overflow-y-auto whitespace-pre-line rounded bg-slate-100 px-2 py-1 font-mono text-[10px] break-all text-slate-700 dark:bg-slate-800 dark:text-slate-200">
                       {spenProbeResult}
                     </div>
                   )}
