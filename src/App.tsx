@@ -101,7 +101,8 @@ type ModalState =
       remoteModifiedTime: string;
     };
 
-const SESSION_LOCATION_KEY = 'sketchfolio_active_view';
+const LAST_LOCATION_KEY = 'sketchfolio_last_view';
+const LEGACY_SESSION_LOCATION_KEY = 'sketchfolio_active_view';
 
 function isWideLandscapeViewport(): boolean {
   if (typeof window === 'undefined') return true;
@@ -153,6 +154,8 @@ export default function App() {
   const [isImportingFiles, setIsImportingFiles] = useState(false);
   const [importProgressLabel, setImportProgressLabel] = useState<string | null>(null);
 
+  const [hasRestoredLocation, setHasRestoredLocation] = useState(false);
+
   const latestDraftsRef = useRef<Record<string, PendingNoteDraft>>({});
   const autosaveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const inFlightSaveRef = useRef<Set<string>>(new Set());
@@ -161,6 +164,8 @@ export default function App() {
   autosaveEnabledRef.current = autosaveEnabled;
   const hasEnteredWorkspaceRef = useRef(hasEnteredWorkspace);
   hasEnteredWorkspaceRef.current = hasEnteredWorkspace;
+  const userEmailRef = useRef<string | null>(user?.email ?? null);
+  userEmailRef.current = user?.email ?? null;
   const activeNoteIdRef = useRef(activeNoteId);
   activeNoteIdRef.current = activeNoteId;
   const rootFolderIdRef = useRef(rootFolderId);
@@ -224,19 +229,22 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (needsAuth) return;
+    if (needsAuth || !hasEnteredWorkspace || !rootFolderId || !hasRestoredLocation) {
+      return;
+    }
     try {
-      window.sessionStorage.setItem(
-        SESSION_LOCATION_KEY,
+      window.localStorage.setItem(
+        LAST_LOCATION_KEY,
         JSON.stringify({
-          containerId: selectedContainerId,
+          email: user?.email ?? null,
+          containerId: selectedContainerId || rootFolderId,
           noteId: activeNoteId,
         })
       );
     } catch {
       // Ignore storage errors
     }
-  }, [needsAuth, selectedContainerId, activeNoteId]);
+  }, [needsAuth, hasEnteredWorkspace, rootFolderId, hasRestoredLocation, selectedContainerId, activeNoteId, user?.email]);
 
   const handleDriveFailure = useCallback((err: unknown) => {
     if (err instanceof DriveAuthError) {
@@ -292,20 +300,28 @@ export default function App() {
 
         if (restoreLastLocation) {
           try {
-            const raw = window.sessionStorage.getItem(SESSION_LOCATION_KEY);
+            const raw =
+              window.localStorage.getItem(LAST_LOCATION_KEY) ??
+              window.sessionStorage.getItem(LEGACY_SESSION_LOCATION_KEY);
             if (raw) {
               const saved = JSON.parse(raw) as {
+                email?: string | null;
                 containerId?: string;
                 noteId?: string | null;
               };
-              if (saved.noteId && loadedItems[saved.noteId]?.kind === 'note') {
-                nextNoteId = saved.noteId;
-                nextContainerId = loadedItems[saved.noteId].parentId || rootId;
-              } else if (
-                saved.containerId &&
-                (saved.containerId === rootId || loadedItems[saved.containerId]?.kind === 'notebook')
-              ) {
-                nextContainerId = saved.containerId;
+              const currentEmail = userEmailRef.current;
+              const matchesAccount =
+                !saved.email || !currentEmail || saved.email === currentEmail;
+              if (matchesAccount) {
+                if (saved.noteId && loadedItems[saved.noteId]?.kind === 'note') {
+                  nextNoteId = saved.noteId;
+                  nextContainerId = loadedItems[saved.noteId].parentId || rootId;
+                } else if (
+                  saved.containerId &&
+                  (saved.containerId === rootId || loadedItems[saved.containerId]?.kind === 'notebook')
+                ) {
+                  nextContainerId = saved.containerId;
+                }
               }
             }
           } catch {
@@ -320,6 +336,12 @@ export default function App() {
           }
           return rootId;
         });
+        if (restoreLastLocation) {
+          if (nextNoteId) {
+            setActiveNoteId(nextNoteId);
+          }
+          setHasRestoredLocation(true);
+        }
 
         if (restoreLastLocation) {
           const backedUpDrafts = await loadAllPendingDraftBackups();
@@ -607,6 +629,7 @@ export default function App() {
     setAuthError(null);
     try {
       const result = await googleSignIn();
+      userEmailRef.current = result.user.email ?? null;
       setUser(result.user);
       setNeedsAuth(false);
       setHasEnteredWorkspace(true);
@@ -709,14 +732,17 @@ export default function App() {
     latestDraftsRef.current = {};
     await clearAllPendingDraftBackups();
     try {
-      window.sessionStorage.removeItem(SESSION_LOCATION_KEY);
+      window.localStorage.removeItem(LAST_LOCATION_KEY);
+      window.sessionStorage.removeItem(LEGACY_SESSION_LOCATION_KEY);
     } catch {
       // Ignore storage errors
     }
     await logout();
+    userEmailRef.current = null;
     setUser(null);
     setHasEnteredWorkspace(false);
     hasEnteredWorkspaceRef.current = false;
+    setHasRestoredLocation(false);
     setNeedsAuth(true);
     setItems({});
     setRootFolderId('');
