@@ -1,19 +1,71 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpDown,
   BookOpen,
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
   FilePenLine,
+  FolderInput,
   MoreHorizontal,
   Pencil,
   Plus,
   Search,
   Trash2,
   Upload,
-  FolderInput,
 } from 'lucide-react';
 import type { ItemKind, WorkspaceItem } from '../types/notes';
+
+export type SidebarSortOrder = 'updated-asc' | 'updated-desc' | 'name-asc' | 'name-desc';
+
+const NOTEBOOK_SORT_STORAGE_KEY = 'sketchfolio_sidebar_notebook_sort';
+const NOTE_SORT_STORAGE_KEY = 'sketchfolio_sidebar_note_sort';
+
+const SORT_OPTIONS: Array<{ value: SidebarSortOrder; label: string; shortLabel: string }> = [
+  { value: 'updated-asc', label: 'Least recently updated', shortLabel: 'Oldest' },
+  { value: 'updated-desc', label: 'Most recently updated', shortLabel: 'Newest' },
+  { value: 'name-asc', label: 'Name (A–Z)', shortLabel: 'A–Z' },
+  { value: 'name-desc', label: 'Name (Z–A)', shortLabel: 'Z–A' },
+];
+
+const NOTEBOOK_SORT_OPTIONS: Array<{ value: SidebarSortOrder; label: string }> = [
+  { value: 'name-asc', label: 'Name (A–Z)' },
+  { value: 'name-desc', label: 'Name (Z–A)' },
+  { value: 'updated-asc', label: 'Least recently updated' },
+  { value: 'updated-desc', label: 'Most recently updated' },
+];
+
+const NOTE_SORT_OPTIONS: Array<{ value: SidebarSortOrder; label: string }> = [
+  { value: 'updated-asc', label: 'Least recently updated' },
+  { value: 'updated-desc', label: 'Most recently updated' },
+  { value: 'name-asc', label: 'Name (A–Z)' },
+  { value: 'name-desc', label: 'Name (Z–A)' },
+];
+
+function parseModifiedTimestamp(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function readSavedSortOrder(storageKey: string, fallback: SidebarSortOrder): SidebarSortOrder {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const saved = window.localStorage.getItem(storageKey);
+    if (
+      saved === 'updated-asc' ||
+      saved === 'updated-desc' ||
+      saved === 'name-asc' ||
+      saved === 'name-desc'
+    ) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return fallback;
+}
 
 interface SidebarTreeProps {
   rootFolderId: string;
@@ -55,19 +107,45 @@ export const SidebarTree: React.FC<SidebarTreeProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [notebookSortOrder, setNotebookSortOrder] = useState<SidebarSortOrder>(() =>
+    readSavedSortOrder(NOTEBOOK_SORT_STORAGE_KEY, 'name-asc')
+  );
+  const [noteSortOrder, setNoteSortOrder] = useState<SidebarSortOrder>(() =>
+    readSavedSortOrder(NOTE_SORT_STORAGE_KEY, 'updated-asc')
+  );
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const treeRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!openMenuId) return;
+    try {
+      window.localStorage.setItem(NOTEBOOK_SORT_STORAGE_KEY, notebookSortOrder);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [notebookSortOrder]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(NOTE_SORT_STORAGE_KEY, noteSortOrder);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [noteSortOrder]);
+
+  useEffect(() => {
+    if (!openMenuId && !sortMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null;
-      if (!target?.closest('[data-sidebar-menu-root]')) {
+      if (openMenuId && !target?.closest('[data-sidebar-menu-root]')) {
         setOpenMenuId(null);
+      }
+      if (sortMenuOpen && !target?.closest('[data-sidebar-sort-root]')) {
+        setSortMenuOpen(false);
       }
     };
     window.addEventListener('pointerdown', handlePointerDown);
     return () => window.removeEventListener('pointerdown', handlePointerDown);
-  }, [openMenuId]);
+  }, [openMenuId, sortMenuOpen]);
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -81,17 +159,81 @@ export const SidebarTree: React.FC<SidebarTreeProps> = ({
     });
   };
 
+  const effectiveModifiedTimes = useMemo(() => {
+    const cache: Record<string, number> = {};
+    const visiting = new Set<string>();
+
+    const compute = (id: string): number => {
+      if (cache[id] !== undefined) return cache[id];
+      const item = items[id];
+      if (!item) return 0;
+
+      let latest = parseModifiedTimestamp(item.modifiedTime);
+      if (item.kind === 'notebook' && !visiting.has(id)) {
+        visiting.add(id);
+        for (const childId of item.childrenIds) {
+          const childLatest = compute(childId);
+          if (childLatest > latest) {
+            latest = childLatest;
+          }
+        }
+        visiting.delete(id);
+      }
+      cache[id] = latest;
+      return latest;
+    };
+
+    for (const id of Object.keys(items)) {
+      compute(id);
+    }
+    return cache;
+  }, [items]);
+
+  const compareItems = useCallback(
+    (a: WorkspaceItem, b: WorkspaceItem): number => {
+      const kindOrder: Record<ItemKind, number> = { notebook: 0, note: 1 };
+      if (kindOrder[a.kind] !== kindOrder[b.kind]) {
+        return kindOrder[a.kind] - kindOrder[b.kind];
+      }
+
+      const activeSortOrder = a.kind === 'notebook' ? notebookSortOrder : noteSortOrder;
+
+      if (activeSortOrder === 'updated-asc' || activeSortOrder === 'updated-desc') {
+        const aTime = effectiveModifiedTimes[a.id] ?? parseModifiedTimestamp(a.modifiedTime);
+        const bTime = effectiveModifiedTimes[b.id] ?? parseModifiedTimestamp(b.modifiedTime);
+        if (aTime !== bTime) {
+          return activeSortOrder === 'updated-asc' ? aTime - bTime : bTime - aTime;
+        }
+      }
+
+      if (activeSortOrder === 'name-desc') {
+        const nameCmp = b.displayName.localeCompare(a.displayName, undefined, {
+          sensitivity: 'base',
+        });
+        if (nameCmp !== 0) return nameCmp;
+      } else {
+        const nameCmp = a.displayName.localeCompare(b.displayName, undefined, {
+          sensitivity: 'base',
+        });
+        if (nameCmp !== 0) return nameCmp;
+      }
+
+      return a.id.localeCompare(b.id);
+    },
+    [effectiveModifiedTimes, notebookSortOrder, noteSortOrder]
+  );
+
   const rootChildren = useMemo(() => {
-    const kindOrder: Record<ItemKind, number> = { notebook: 0, note: 1 };
     return Object.values(items)
       .filter((item) => item.parentId === rootFolderId)
-      .sort((a, b) => {
-        if (kindOrder[a.kind] !== kindOrder[b.kind]) {
-          return kindOrder[a.kind] - kindOrder[b.kind];
-        }
-        return a.displayName.localeCompare(b.displayName, undefined, { sensitivity: 'base' });
-      });
-  }, [items, rootFolderId]);
+      .sort(compareItems);
+  }, [items, rootFolderId, compareItems]);
+
+  const notebookSortShort =
+    SORT_OPTIONS.find((opt) => opt.value === notebookSortOrder)?.shortLabel ?? 'A–Z';
+  const noteSortShort =
+    SORT_OPTIONS.find((opt) => opt.value === noteSortOrder)?.shortLabel ?? 'Oldest';
+  const currentSortSummary = `Notebooks: ${notebookSortShort} · Notes: ${noteSortShort}`;
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -319,7 +461,11 @@ export const SidebarTree: React.FC<SidebarTreeProps> = ({
 
         {isContainer && isExpanded && item.childrenIds.length > 0 && (
           <div className="mt-0.5 space-y-0.5">
-            {item.childrenIds.map((childId) => renderNode(childId, depth + 1))}
+            {item.childrenIds
+              .map((childId) => items[childId])
+              .filter((child): child is WorkspaceItem => Boolean(child))
+              .sort(compareItems)
+              .map((child) => renderNode(child.id, depth + 1))}
           </div>
         )}
       </div>
@@ -358,6 +504,88 @@ export const SidebarTree: React.FC<SidebarTreeProps> = ({
             aria-label="Filter notes and notebooks"
             className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:bg-slate-900"
           />
+        </div>
+
+        <div data-sidebar-sort-root className="relative mt-2 flex items-center justify-between gap-2">
+          <span className="shrink-0 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            Order
+          </span>
+          <button
+            type="button"
+            onClick={() => setSortMenuOpen((prev) => !prev)}
+            aria-haspopup="menu"
+            aria-expanded={sortMenuOpen}
+            aria-label="Change notebook and note sort order"
+            className="flex min-w-0 items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <ArrowUpDown className="h-3 w-3 shrink-0 text-slate-400" />
+            <span className="truncate">{currentSortSummary}</span>
+            <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+          </button>
+
+          {sortMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Sidebar sort order"
+              className="absolute right-0 top-7 z-30 w-56 rounded-lg border border-slate-200 bg-white py-1.5 shadow-lg dark:border-slate-700 dark:bg-slate-900"
+            >
+              <div className="px-3 pb-1 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                Notebooks
+              </div>
+              {NOTEBOOK_SORT_OPTIONS.map((option) => {
+                const isSelected = notebookSortOrder === option.value;
+                return (
+                  <button
+                    key={`nb-${option.value}`}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isSelected}
+                    onClick={() => {
+                      setNotebookSortOrder(option.value);
+                      setSortMenuOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors ${
+                      isSelected
+                        ? 'bg-indigo-50 font-medium text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300'
+                        : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span>{option.label}</span>
+                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  </button>
+                );
+              })}
+
+              <div className="my-1.5 border-t border-slate-100 dark:border-slate-800" />
+
+              <div className="px-3 pb-1 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                Notes
+              </div>
+              {NOTE_SORT_OPTIONS.map((option) => {
+                const isSelected = noteSortOrder === option.value;
+                return (
+                  <button
+                    key={`note-${option.value}`}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isSelected}
+                    onClick={() => {
+                      setNoteSortOrder(option.value);
+                      setSortMenuOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors ${
+                      isSelected
+                        ? 'bg-indigo-50 font-medium text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300'
+                        : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span>{option.label}</span>
+                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
