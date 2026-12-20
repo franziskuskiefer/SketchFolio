@@ -2688,7 +2688,53 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           </button>
         )}
 
-        {isGuestCollab && collabActive && guestNamePromptOpen && !collabModalOpen && (
+        {isGuestCollab && collabActive && collabStatus !== 'connected' && !collabModalOpen && (
+          <div className="absolute left-1/2 top-3 z-[20] flex w-[min(92vw,420px)] -translate-x-1/2 items-center gap-2.5 rounded-xl border border-slate-200/90 bg-white/95 px-3 py-2 text-xs shadow-lg backdrop-blur-xs md:top-[70px] dark:border-slate-700 dark:bg-slate-900/95">
+            {collabStatus === 'connecting' ? (
+              <>
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
+                <span className="min-w-0 flex-1 truncate text-slate-700 dark:text-slate-200">
+                  {collabError || 'Connecting to host...'}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="h-2 w-2 shrink-0 rounded-full bg-rose-500" />
+                <span className="min-w-0 flex-1 leading-snug text-rose-700 dark:text-rose-400">
+                  {collabError || 'Could not connect to host.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCollabModalOpen(true)}
+                  className="shrink-0 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Settings
+                </button>
+                {guestInvite && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      startCollabSession({
+                        role: 'guest',
+                        roomId: guestInvite.roomId,
+                        keyString: guestInvite.keyString,
+                      })
+                    }
+                    className="shrink-0 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                  >
+                    Retry
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {isGuestCollab &&
+          collabActive &&
+          collabStatus === 'connected' &&
+          guestNamePromptOpen &&
+          !collabModalOpen && (
           <form
             onSubmit={(e) => {
               e.preventDefault();

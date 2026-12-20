@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   EyeOff,
@@ -18,6 +20,7 @@ import type {
   CollabParticipant,
   CollabRole,
 } from '../services/peerCollab';
+import { getSavedTurnConfig, saveTurnConfig } from '../utils/collabCrypto';
 
 interface LiveShareModalProps {
   noteName: string;
@@ -61,10 +64,48 @@ export const LiveShareModal: React.FC<LiveShareModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [draftName, setDraftName] = useState(displayName);
   const [nameSaved, setNameSaved] = useState(false);
+  const [turnOpen, setTurnOpen] = useState(false);
+  const [turnUrl, setTurnUrl] = useState(() => getSavedTurnConfig()?.url ?? '');
+  const [turnUsername, setTurnUsername] = useState(() => getSavedTurnConfig()?.username ?? '');
+  const [turnCredential, setTurnCredential] = useState(() => getSavedTurnConfig()?.credential ?? '');
+  const [turnSaved, setTurnSaved] = useState(false);
+  const hasSavedTurn = Boolean(getSavedTurnConfig());
 
   useEffect(() => {
     setDraftName(displayName);
   }, [displayName]);
+
+  const handleSaveTurn = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanUrl = turnUrl.trim();
+    if (!cleanUrl) {
+      saveTurnConfig(null);
+      setTurnUsername('');
+      setTurnCredential('');
+      setTurnSaved(true);
+      window.setTimeout(() => setTurnSaved(false), 1800);
+      return;
+    }
+    if (!cleanUrl.startsWith('turn:') && !cleanUrl.startsWith('turns:')) {
+      return;
+    }
+    saveTurnConfig({
+      url: cleanUrl,
+      username: turnUsername.trim(),
+      credential: turnCredential,
+    });
+    setTurnSaved(true);
+    window.setTimeout(() => setTurnSaved(false), 1800);
+  };
+
+  const handleClearTurn = () => {
+    saveTurnConfig(null);
+    setTurnUrl('');
+    setTurnUsername('');
+    setTurnCredential('');
+    setTurnSaved(true);
+    window.setTimeout(() => setTurnSaved(false), 1800);
+  };
 
   const handleSaveName = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -209,21 +250,21 @@ export const LiveShareModal: React.FC<LiveShareModalProps> = ({
                 <div className="flex items-center gap-2 text-xs font-medium">
                   {status === 'connecting' ? (
                     <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
                       <span className="text-slate-700 dark:text-slate-200">
-                        {role === 'host' ? 'Opening room...' : 'Connecting to host...'}
+                        {errorMessage || (role === 'host' ? 'Opening room...' : 'Connecting to host...')}
                       </span>
                     </>
                   ) : status === 'connected' ? (
                     <>
-                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
                       <span className="text-emerald-700 dark:text-emerald-400">
                         {role === 'host' ? 'Live — hosting session' : 'Connected to live session'}
                       </span>
                     </>
                   ) : (
                     <>
-                      <span className="h-2 w-2 rounded-full bg-rose-500" />
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-rose-500" />
                       <span className="text-rose-700 dark:text-rose-400">
                         {errorMessage || 'Connection interrupted'}
                       </span>
@@ -393,6 +434,83 @@ export const LiveShareModal: React.FC<LiveShareModalProps> = ({
                     );
                   })}
                 </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200/80 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setTurnOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between px-3 py-2 text-left text-[11px] font-medium text-slate-600 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                >
+                  <span>
+                    TURN relay (optional, for strict networks){hasSavedTurn ? ' · Configured' : ''}
+                  </span>
+                  {turnOpen ? (
+                    <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                </button>
+                {turnOpen && (
+                  <form
+                    onSubmit={handleSaveTurn}
+                    className="space-y-2 border-t border-slate-200/80 px-3 py-2.5 dark:border-slate-800"
+                  >
+                    <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                      Most networks connect directly via STUN. If a firewall or mobile NAT blocks direct WebRTC, add credentials from a free-tier Metered or Cloudflare TURN server (stored only in this browser).
+                    </p>
+                    <input
+                      type="text"
+                      value={turnUrl}
+                      onChange={(e) => setTurnUrl(e.target.value)}
+                      placeholder="turn:your-server.example:3478 (comma-separated)"
+                      aria-label="TURN server URL"
+                      className="w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={turnUsername}
+                        onChange={(e) => setTurnUsername(e.target.value)}
+                        placeholder="Username"
+                        aria-label="TURN username"
+                        className="w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                      <input
+                        type="password"
+                        value={turnCredential}
+                        onChange={(e) => setTurnCredential(e.target.value)}
+                        placeholder="Credential / password"
+                        aria-label="TURN credential"
+                        className="w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      {hasSavedTurn && (
+                        <button
+                          type="button"
+                          onClick={handleClearTurn}
+                          className="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        >
+                          Clear
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        className="flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                      >
+                        {turnSaved ? (
+                          <>
+                            <Check className="h-3 w-3" />
+                            <span>Saved</span>
+                          </>
+                        ) : (
+                          <span>Save TURN</span>
+                        )}
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
 
               <div className="flex items-center justify-between border-t border-slate-100 pt-3 dark:border-slate-800">

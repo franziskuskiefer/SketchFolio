@@ -5,6 +5,7 @@ import {
   type EncryptedEnvelope,
   decryptPayload,
   encryptPayload,
+  getSavedTurnConfig,
   importRoomKey,
 } from '../utils/collabCrypto';
 
@@ -151,26 +152,33 @@ function isEncryptedEnvelope(value: unknown): value is EncryptedEnvelope {
   return typeof candidate.iv === 'string' && typeof candidate.ct === 'string';
 }
 
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
+function buildRtcConfig(): RTCConfiguration {
+  const iceServers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-    { urls: 'stun:openrelay.metered.ca:80' },
-    {
-      urls: [
-        'turn:openrelay.metered.ca:80',
-        'turn:openrelay.metered.ca:443',
-        'turn:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:443?transport=tcp',
-      ],
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
-    },
-  ],
-  iceCandidatePoolSize: 4,
-};
+  ];
+
+  const customTurn = getSavedTurnConfig();
+  if (customTurn) {
+    const urls = customTurn.url
+      .split(',')
+      .map((u) => u.trim())
+      .filter((u) => u.startsWith('turn:') || u.startsWith('turns:'));
+    if (urls.length > 0) {
+      iceServers.push({
+        urls,
+        ...(customTurn.username ? { username: customTurn.username } : {}),
+        ...(customTurn.credential ? { credential: customTurn.credential } : {}),
+      });
+    }
+  }
+
+  return {
+    iceServers,
+    iceCandidatePoolSize: 4,
+  };
+}
 
 function waitForBufferDrain(conn: DataConnection): Promise<void> {
   const dc = (conn as unknown as { dataChannel?: RTCDataChannel }).dataChannel;
@@ -305,15 +313,21 @@ export class PeerCollabSession {
 
     const peer = new Peer(this.selfId, {
       debug: 0,
-      config: RTC_CONFIG,
+      config: buildRtcConfig(),
     });
     this.peer = peer;
+
+    this.callbacks.onStatusChange(
+      'connecting',
+      this.role === 'host' ? 'Opening room on signaling server...' : 'Contacting signaling server...'
+    );
 
     peer.on('open', () => {
       if (this.destroyed) return;
       if (this.role === 'host') {
         this.callbacks.onStatusChange('connected', null);
       } else {
+        this.callbacks.onStatusChange('connecting', 'Negotiating peer-to-peer connection...');
         this.connectToHost();
       }
     });
@@ -465,7 +479,7 @@ export class PeerCollabSession {
     const handleDisconnect = () => {
       if (!openedOnce) {
         failBeforeOpen(
-          'Could not establish a peer-to-peer connection across networks. Try retrying.'
+          'Could not connect peer-to-peer between these networks. A strict firewall or NAT may require a TURN relay server (configurable in Live Collaboration settings).'
         );
         return;
       }
@@ -496,7 +510,7 @@ export class PeerCollabSession {
       this.connectTimer = window.setTimeout(() => {
         if (!conn.open && !openedOnce && !this.destroyed) {
           failBeforeOpen(
-            'Timed out connecting to host. One network may block peer-to-peer connections — try retrying.'
+            'Timed out connecting peer-to-peer. One network may block direct WebRTC — try retrying or configure a TURN relay server in Live Collaboration settings.'
           );
         }
       }, CONNECT_TIMEOUT_MS);

@@ -172,3 +172,49 @@ export function saveCollabDisplayName(name: string): void {
     // Ignore storage errors
   }
 }
+
+export interface CustomTurnConfig {
+  url: string;
+  username: string;
+  credential: string;
+}
+
+const TURN_CONFIG_KEY = 'sketchfolio_collab_turn';
+
+export function getSavedTurnConfig(): CustomTurnConfig | null {
+  try {
+    const raw = window.localStorage.getItem(TURN_CONFIG_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CustomTurnConfig>;
+    const url = typeof parsed.url === 'string' ? parsed.url.trim() : '';
+    if (!url || (!url.startsWith('turn:') && !url.startsWith('turns:'))) {
+      return null;
+    }
+    return {
+      url,
+      username: typeof parsed.username === 'string' ? parsed.username.trim() : '',
+      credential: typeof parsed.credential === 'string' ? parsed.credential : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveTurnConfig(config: CustomTurnConfig | null): void {
+  try {
+    if (!config || !config.url.trim()) {
+      window.localStorage.removeItem(TURN_CONFIG_KEY);
+      return;
+    }
+    window.localStorage.setItem(
+      TURN_CONFIG_KEY,
+      JSON.stringify({
+        url: config.url.trim(),
+        username: config.username.trim(),
+        credential: config.credential,
+      })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
