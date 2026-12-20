@@ -40,6 +40,7 @@ import {
   RotateCcw,
   Save,
   Unlock,
+  X,
 } from 'lucide-react';
 import type { PendingNoteDraft, WorkspaceItem } from '../types/notes';
 import {
@@ -61,6 +62,7 @@ import {
   generateRoomId,
   generateRoomKeyString,
   getSavedCollabDisplayName,
+  hasSavedCollabDisplayName,
   pickCollaboratorColor,
   saveCollabDisplayName,
 } from '../utils/collabCrypto';
@@ -68,6 +70,7 @@ import {
   type CollabConnectionStatus,
   type CollabParticipant,
   type CollabRole,
+  type CollabViewportPayload,
   PeerCollabSession,
 } from '../services/peerCollab';
 import { LiveShareModal } from './LiveShareModal';
@@ -181,13 +184,26 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const [collabError, setCollabError] = useState<string | null>(null);
   const [collabShareUrl, setCollabShareUrl] = useState<string | null>(null);
   const [collabParticipants, setCollabParticipants] = useState<CollabParticipant[]>([]);
+  const [collabFollowingId, setCollabFollowingId] = useState<string | null>(null);
+  const [collabFollowedByIds, setCollabFollowedByIds] = useState<string[]>([]);
+  const [guestNamePromptOpen, setGuestNamePromptOpen] = useState<boolean>(
+    () => isGuestCollab && !hasSavedCollabDisplayName()
+  );
+  const [guestNameDraft, setGuestNameDraft] = useState<string>('');
 
   const collabSessionRef = useRef<PeerCollabSession | null>(null);
   const collabSentVersionsRef = useRef<Map<string, string>>(new Map());
   const collabSentFileIdsRef = useRef<Set<string>>(new Set());
   const collaboratorsRef = useRef<Map<SocketId, Collaborator>>(new Map());
   const collabParticipantsRef = useRef<CollabParticipant[]>([]);
+  const collabFollowingIdRef = useRef<string | null>(null);
+  collabFollowingIdRef.current = collabFollowingId;
   const lastPointerBroadcastAtRef = useRef<number>(0);
+  const lastViewportBroadcastAtRef = useRef<number>(0);
+  const viewportBroadcastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isApplyingRemoteViewportRef = useRef<boolean>(false);
+  const applyingViewportResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const apiUnsubscribersRef = useRef<Array<() => void>>([]);
   const collabBroadcastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isGuestCollabRef = useRef(isGuestCollab);
   isGuestCollabRef.current = isGuestCollab;
@@ -201,6 +217,9 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     elements: readonly OrderedExcalidrawElement[];
     viewBackgroundColor: string;
     noteName: string;
+    scrollX?: number;
+    scrollY?: number;
+    zoom?: number;
   } | null>(null);
 
   const [penWidth, setPenWidth] = useState<number>(() => {
@@ -1068,12 +1087,83 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     []
   );
 
+  const syncCollaboratorsFromParticipants = useCallback((participants: CollabParticipant[]) => {
+    const activeRemoteIds = new Set<string>();
+    const map = collaboratorsRef.current;
+
+    for (const p of participants) {
+      if (p.isSelf) continue;
+      activeRemoteIds.add(p.id);
+      const existing = map.get(p.id as SocketId);
+      map.set(p.id as SocketId, {
+        ...existing,
+        socketId: p.id as SocketId,
+        id: p.id,
+        username: p.username,
+        color: p.color,
+      });
+    }
+
+    for (const socketId of Array.from(map.keys())) {
+      if (!activeRemoteIds.has(socketId)) {
+        map.delete(socketId);
+      }
+    }
+
+    const currentApi = excalidrawAPIRef.current;
+    if (!currentApi) return;
+
+    const currentFollowId = collabFollowingIdRef.current;
+    if (currentFollowId && !activeRemoteIds.has(currentFollowId)) {
+      collabFollowingIdRef.current = null;
+      setCollabFollowingId(null);
+      currentApi.updateScene({
+        collaborators: new Map(map),
+        appState: { userToFollow: null },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      return;
+    }
+
+    if (currentFollowId) {
+      const target = participants.find((p) => p.id === currentFollowId);
+      if (target) {
+        const currentFollowState = currentApi.getAppState().userToFollow;
+        if (currentFollowState && currentFollowState.username !== target.username) {
+          currentApi.updateScene({
+            collaborators: new Map(map),
+            appState: {
+              userToFollow: { socketId: target.id as SocketId, username: target.username },
+            },
+            captureUpdate: CaptureUpdateAction.NEVER,
+          });
+          return;
+        }
+      }
+    }
+
+    currentApi.updateScene({
+      collaborators: new Map(map),
+      captureUpdate: CaptureUpdateAction.NEVER,
+    });
+  }, []);
+
   const stopCollabSession = useCallback(
     (notifyGuestLeave = false) => {
       if (collabBroadcastTimerRef.current) {
         clearTimeout(collabBroadcastTimerRef.current);
         collabBroadcastTimerRef.current = null;
       }
+      if (viewportBroadcastTimerRef.current) {
+        clearTimeout(viewportBroadcastTimerRef.current);
+        viewportBroadcastTimerRef.current = null;
+      }
+      if (applyingViewportResetTimerRef.current) {
+        clearTimeout(applyingViewportResetTimerRef.current);
+        applyingViewportResetTimerRef.current = null;
+      }
+      isApplyingRemoteViewportRef.current = false;
+
       const existing = collabSessionRef.current;
       collabSessionRef.current = null;
       if (existing) {
@@ -1084,12 +1174,14 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       collabSentVersionsRef.current.clear();
       collabSentFileIdsRef.current.clear();
       pendingGuestInitRef.current = null;
+      collabFollowingIdRef.current = null;
 
       const api = excalidrawAPIRef.current;
       if (api) {
         try {
           api.updateScene({
             collaborators: new Map(),
+            appState: { userToFollow: null },
             captureUpdate: CaptureUpdateAction.NEVER,
           });
         } catch {
@@ -1103,6 +1195,8 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       setCollabError(null);
       setCollabShareUrl(null);
       setCollabParticipants([]);
+      setCollabFollowingId(null);
+      setCollabFollowedByIds([]);
 
       if (notifyGuestLeave && isGuestCollabRef.current) {
         onLeaveGuestCollabRef.current?.();
@@ -1116,7 +1210,9 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       stopCollabSession(false);
 
       const cleanName = collabDisplayName.trim() || getSavedCollabDisplayName(userEmail);
-      saveCollabDisplayName(cleanName);
+      if (params.role === 'host' || hasSavedCollabDisplayName()) {
+        saveCollabDisplayName(cleanName);
+      }
       setCollabDisplayName(cleanName);
 
       const color = pickCollaboratorColor(cleanName);
@@ -1127,6 +1223,11 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       setCollabStatus('connecting');
       setCollabError(null);
       setCollabShareUrl(shareUrl);
+
+      if (params.role === 'guest' && !hasSavedCollabDisplayName()) {
+        setGuestNameDraft('');
+        setGuestNamePromptOpen(true);
+      }
 
       const api = excalidrawAPIRef.current;
       if (api && params.role === 'host') {
@@ -1152,6 +1253,51 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             if (collabSessionRef.current !== session) return;
             collabParticipantsRef.current = participants;
             setCollabParticipants(participants);
+            syncCollaboratorsFromParticipants(participants);
+          },
+          onFollowedByChange: (followerIds) => {
+            if (collabSessionRef.current !== session) return;
+            setCollabFollowedByIds(followerIds);
+          },
+          getSelfViewport: () => {
+            const currentApi = excalidrawAPIRef.current;
+            if (!currentApi) return null;
+            const appState = currentApi.getAppState();
+            return {
+              scrollX: appState.scrollX,
+              scrollY: appState.scrollY,
+              zoom: appState.zoom.value,
+            };
+          },
+          onRemoteViewport: (senderId, viewport: CollabViewportPayload) => {
+            if (collabSessionRef.current !== session) return;
+            if (collabFollowingIdRef.current !== senderId) return;
+            const currentApi = excalidrawAPIRef.current;
+            if (!currentApi) return;
+            if (
+              !Number.isFinite(viewport.scrollX) ||
+              !Number.isFinite(viewport.scrollY) ||
+              !Number.isFinite(viewport.zoom) ||
+              viewport.zoom <= 0
+            ) {
+              return;
+            }
+            isApplyingRemoteViewportRef.current = true;
+            if (applyingViewportResetTimerRef.current) {
+              clearTimeout(applyingViewportResetTimerRef.current);
+            }
+            currentApi.updateScene({
+              appState: {
+                scrollX: viewport.scrollX,
+                scrollY: viewport.scrollY,
+                zoom: { value: viewport.zoom as AppState['zoom']['value'] },
+              },
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+            applyingViewportResetTimerRef.current = setTimeout(() => {
+              isApplyingRemoteViewportRef.current = false;
+              applyingViewportResetTimerRef.current = null;
+            }, 80);
           },
           getHostSnapshot: () => {
             const currentApi = excalidrawAPIRef.current;
@@ -1180,6 +1326,9 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
                 elements: restoredElements,
                 viewBackgroundColor: snapshot.viewBackgroundColor,
                 noteName: snapshot.noteName,
+                scrollX: snapshot.scrollX,
+                scrollY: snapshot.scrollY,
+                zoom: snapshot.zoom,
               };
               return;
             }
@@ -1284,14 +1433,19 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           },
           onPeerLeft: (peerId) => {
             if (collabSessionRef.current !== session) return;
-            if (collaboratorsRef.current.delete(peerId as SocketId)) {
-              const currentApi = excalidrawAPIRef.current;
-              if (currentApi) {
-                currentApi.updateScene({
-                  collaborators: new Map(collaboratorsRef.current),
-                  captureUpdate: CaptureUpdateAction.NEVER,
-                });
-              }
+            const currentApi = excalidrawAPIRef.current;
+            const removed = collaboratorsRef.current.delete(peerId as SocketId);
+            const wasFollowing = collabFollowingIdRef.current === peerId;
+            if (wasFollowing) {
+              collabFollowingIdRef.current = null;
+              setCollabFollowingId(null);
+            }
+            if ((removed || wasFollowing) && currentApi) {
+              currentApi.updateScene({
+                collaborators: new Map(collaboratorsRef.current),
+                ...(wasFollowing ? { appState: { userToFollow: null } } : {}),
+                captureUpdate: CaptureUpdateAction.NEVER,
+              });
             }
           },
         },
@@ -1300,8 +1454,32 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       collabSessionRef.current = session;
       void session.start();
     },
-    [collabDisplayName, stopCollabSession, syncCollabSentState, userEmail]
+    [collabDisplayName, stopCollabSession, syncCollaboratorsFromParticipants, syncCollabSentState, userEmail]
   );
+
+  const handleUpdateCollabDisplayName = useCallback((nextName: string) => {
+    const clean = nextName.trim().slice(0, 32);
+    if (!clean) return;
+    saveCollabDisplayName(clean);
+    setCollabDisplayName(clean);
+    setGuestNamePromptOpen(false);
+    const color = pickCollaboratorColor(clean);
+    collabSessionRef.current?.updateProfile(clean, color);
+  }, []);
+
+  const handleToggleFollowParticipant = useCallback((participant: CollabParticipant) => {
+    const currentApi = excalidrawAPIRef.current;
+    if (!currentApi) return;
+    const isAlreadyFollowing = collabFollowingIdRef.current === participant.id;
+    currentApi.updateScene({
+      appState: {
+        userToFollow: isAlreadyFollowing
+          ? null
+          : { socketId: participant.id as SocketId, username: participant.username },
+      },
+      captureUpdate: CaptureUpdateAction.NEVER,
+    });
+  }, []);
 
   const handleStartHosting = useCallback(() => {
     const roomId = generateRoomId();
@@ -1357,23 +1535,103 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
   const handleExcalidrawAPI = useCallback(
     (api: ExcalidrawImperativeAPI) => {
+      for (const unsub of apiUnsubscribersRef.current) {
+        try {
+          unsub();
+        } catch {
+          // Ignore unsubscribe errors
+        }
+      }
+      apiUnsubscribersRef.current = [];
       excalidrawAPIRef.current = api;
+
+      const unsubFollow = api.onUserFollow((payload) => {
+        if (payload.action === 'FOLLOW') {
+          const targetId = payload.userToFollow.socketId;
+          collabFollowingIdRef.current = targetId;
+          setCollabFollowingId(targetId);
+          collabSessionRef.current?.setFollowing(targetId);
+        } else {
+          if (collabFollowingIdRef.current === payload.userToFollow.socketId) {
+            collabFollowingIdRef.current = null;
+            setCollabFollowingId(null);
+            collabSessionRef.current?.setFollowing(null);
+          }
+        }
+      });
+
+      const unsubScroll = api.onScrollChange((scrollX, scrollY, zoom) => {
+        if (isApplyingRemoteViewportRef.current) return;
+        const session = collabSessionRef.current;
+        if (!session || !session.hasFollowers()) return;
+        const now = Date.now();
+        const payload: CollabViewportPayload = { scrollX, scrollY, zoom: zoom.value };
+        if (now - lastViewportBroadcastAtRef.current >= 60) {
+          lastViewportBroadcastAtRef.current = now;
+          session.broadcastViewport(payload);
+        } else if (!viewportBroadcastTimerRef.current) {
+          viewportBroadcastTimerRef.current = setTimeout(() => {
+            viewportBroadcastTimerRef.current = null;
+            const liveSession = collabSessionRef.current;
+            const liveApi = excalidrawAPIRef.current;
+            if (!liveSession || !liveApi || !liveSession.hasFollowers()) return;
+            lastViewportBroadcastAtRef.current = Date.now();
+            const appState = liveApi.getAppState();
+            liveSession.broadcastViewport({
+              scrollX: appState.scrollX,
+              scrollY: appState.scrollY,
+              zoom: appState.zoom.value,
+            });
+          }, 60);
+        }
+      });
+
+      apiUnsubscribersRef.current.push(unsubFollow, unsubScroll);
+
       if (pendingGuestInitRef.current) {
         const snapshot = pendingGuestInitRef.current;
         pendingGuestInitRef.current = null;
+        const currentAppState = api.getAppState();
+        const hasScroll =
+          typeof snapshot.scrollX === 'number' && typeof snapshot.scrollY === 'number';
+        const hasZoom =
+          typeof snapshot.zoom === 'number' && Number.isFinite(snapshot.zoom) && snapshot.zoom > 0;
         api.updateScene({
           elements: snapshot.elements,
           appState: {
             viewBackgroundColor: snapshot.viewBackgroundColor,
+            scrollX: hasScroll ? snapshot.scrollX! : currentAppState.scrollX,
+            scrollY: hasScroll ? snapshot.scrollY! : currentAppState.scrollY,
+            zoom: hasZoom
+              ? { value: snapshot.zoom as AppState['zoom']['value'] }
+              : currentAppState.zoom,
           },
           captureUpdate: CaptureUpdateAction.NEVER,
         });
         lastReportedVersionRef.current = getComparableSceneVersion(snapshot.elements);
       }
+
+      if (collabParticipantsRef.current.length > 0) {
+        syncCollaboratorsFromParticipants(collabParticipantsRef.current);
+      }
+
       window.requestAnimationFrame(() => syncDesktopStylePanelPresence());
     },
-    [syncDesktopStylePanelPresence]
+    [syncCollaboratorsFromParticipants, syncDesktopStylePanelPresence]
   );
+
+  useEffect(() => {
+    return () => {
+      for (const unsub of apiUnsubscribersRef.current) {
+        try {
+          unsub();
+        } catch {
+          // Ignore unsubscribe errors
+        }
+      }
+      apiUnsubscribersRef.current = [];
+    };
+  }, []);
 
   const applyPenWidth = useCallback((nextValue: number) => {
     const nextWidth = clampPenWidth(nextValue);
@@ -2430,6 +2688,41 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           </button>
         )}
 
+        {isGuestCollab && collabActive && guestNamePromptOpen && !collabModalOpen && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleUpdateCollabDisplayName(guestNameDraft || collabDisplayName);
+            }}
+            className="absolute left-1/2 top-3 z-[20] flex w-[min(92vw,340px)] -translate-x-1/2 items-center gap-2 rounded-xl border border-slate-200/90 bg-white/95 px-3 py-2 shadow-lg backdrop-blur-xs md:top-[70px] dark:border-slate-700 dark:bg-slate-900/95"
+          >
+            <input
+              type="text"
+              autoFocus
+              maxLength={32}
+              value={guestNameDraft}
+              onChange={(e) => setGuestNameDraft(e.target.value)}
+              placeholder="Set your name for this share..."
+              aria-label="Your display name"
+              className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:bg-slate-900"
+            />
+            <button
+              type="submit"
+              className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700"
+            >
+              Join
+            </button>
+            <button
+              type="button"
+              onClick={() => setGuestNamePromptOpen(false)}
+              aria-label="Dismiss name prompt"
+              className="shrink-0 rounded-md p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </form>
+        )}
+
         <Excalidraw
           key={`${note.id}-${discardVersion}`}
           excalidrawAPI={handleExcalidrawAPI}
@@ -2456,7 +2749,11 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           shareUrl={collabShareUrl}
           participants={collabParticipants}
           displayName={collabDisplayName}
+          followingUserId={collabFollowingId}
+          followedByIds={collabFollowedByIds}
           onChangeDisplayName={setCollabDisplayName}
+          onSaveDisplayName={handleUpdateCollabDisplayName}
+          onToggleFollow={handleToggleFollowParticipant}
           onStartSharing={handleStartHosting}
           onStopSession={() => stopCollabSession(true)}
           onRetry={

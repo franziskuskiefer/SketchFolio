@@ -139,6 +139,15 @@ export function pickCollaboratorColor(seed?: string): { background: string; stro
 
 const DISPLAY_NAME_KEY = 'sketchfolio_collab_name';
 
+export function hasSavedCollabDisplayName(): boolean {
+  try {
+    const saved = window.localStorage.getItem(DISPLAY_NAME_KEY);
+    return Boolean(saved && saved.trim());
+  } catch {
+    return false;
+  }
+}
+
 export function getSavedCollabDisplayName(fallbackEmail?: string | null): string {
   try {
     const saved = window.localStorage.getItem(DISPLAY_NAME_KEY);

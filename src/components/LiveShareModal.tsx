@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import {
   Check,
   Copy,
+  Eye,
+  EyeOff,
   Link2,
   Loader2,
   LogOut,
@@ -26,7 +28,11 @@ interface LiveShareModalProps {
   shareUrl: string | null;
   participants: CollabParticipant[];
   displayName: string;
+  followingUserId?: string | null;
+  followedByIds?: string[];
   onChangeDisplayName: (name: string) => void;
+  onSaveDisplayName?: (name: string) => void;
+  onToggleFollow?: (participant: CollabParticipant) => void;
   onStartSharing: () => void;
   onStopSession: () => void;
   onRetry?: () => void;
@@ -42,13 +48,35 @@ export const LiveShareModal: React.FC<LiveShareModalProps> = ({
   shareUrl,
   participants,
   displayName,
+  followingUserId = null,
+  followedByIds = [],
   onChangeDisplayName,
+  onSaveDisplayName,
+  onToggleFollow,
   onStartSharing,
   onStopSession,
   onRetry,
   onClose,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [draftName, setDraftName] = useState(displayName);
+  const [nameSaved, setNameSaved] = useState(false);
+
+  useEffect(() => {
+    setDraftName(displayName);
+  }, [displayName]);
+
+  const handleSaveName = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = draftName.trim().slice(0, 32);
+    if (!trimmed) {
+      setDraftName(displayName);
+      return;
+    }
+    onSaveDisplayName?.(trimmed);
+    setNameSaved(true);
+    window.setTimeout(() => setNameSaved(false), 1800);
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -253,32 +281,117 @@ export const LiveShareModal: React.FC<LiveShareModalProps> = ({
                 </div>
               )}
 
-              <div>
-                <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200">
-                  <Users className="h-3.5 w-3.5 text-slate-400" />
-                  <span>Participants ({participants.length})</span>
-                </div>
-                <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-lg border border-slate-100 bg-slate-50/70 p-2 dark:border-slate-800 dark:bg-slate-950/50">
-                  {participants.map((p) => (
-                    <div
-                      key={p.id}
-                      className="flex items-center justify-between gap-2 rounded-md bg-white px-2.5 py-1.5 text-xs shadow-2xs dark:bg-slate-900"
+              {onSaveDisplayName && (
+                <form onSubmit={handleSaveName}>
+                  <label
+                    htmlFor="collab-active-display-name"
+                    className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-200"
+                  >
+                    Your display name
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="collab-active-display-name"
+                      type="text"
+                      maxLength={32}
+                      value={draftName}
+                      onChange={(e) => setDraftName(e.target.value)}
+                      placeholder="Enter your name..."
+                      className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:bg-slate-900"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!draftName.trim() || draftName.trim() === displayName}
+                      className="flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                     >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span
-                          className="h-2.5 w-2.5 shrink-0 rounded-full"
-                          style={{ backgroundColor: p.color.stroke }}
-                        />
-                        <span className="truncate font-medium text-slate-800 dark:text-slate-100">
-                          {p.username}
-                          {p.isSelf ? ' (you)' : ''}
-                        </span>
+                      {nameSaved ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          <span>Saved</span>
+                        </>
+                      ) : (
+                        <span>Update</span>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div>
+                <div className="mb-2 flex items-center justify-between gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
+                  <div className="flex items-center gap-1.5">
+                    <Users className="h-3.5 w-3.5 text-slate-400" />
+                    <span>Participants ({participants.length})</span>
+                  </div>
+                  {followedByIds.length > 0 && (
+                    <span className="text-[11px] font-normal text-indigo-600 dark:text-indigo-400">
+                      {followedByIds.length} following you
+                    </span>
+                  )}
+                </div>
+                <div className="max-h-44 space-y-1.5 overflow-y-auto rounded-lg border border-slate-100 bg-slate-50/70 p-2 dark:border-slate-800 dark:bg-slate-950/50">
+                  {participants.map((p) => {
+                    const isFollowing = followingUserId === p.id;
+                    const isFollowingMe = followedByIds.includes(p.id);
+                    return (
+                      <div
+                        key={p.id}
+                        className="flex items-center justify-between gap-2 rounded-md bg-white px-2.5 py-1.5 text-xs shadow-2xs dark:bg-slate-900"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: p.color.stroke }}
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-slate-800 dark:text-slate-100">
+                              {p.username}
+                              {p.isSelf ? ' (you)' : ''}
+                            </div>
+                            {isFollowingMe && (
+                              <div className="text-[10px] text-indigo-600 dark:text-indigo-400">
+                                Following you
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="text-[10px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                            {p.role}
+                          </span>
+                          {!p.isSelf && onToggleFollow && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onToggleFollow(p);
+                                if (!isFollowing) {
+                                  onClose();
+                                }
+                              }}
+                              title={isFollowing ? `Stop following ${p.username}` : `Follow ${p.username}'s view`}
+                              className={`flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                isFollowing
+                                  ? 'border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                              }`}
+                            >
+                              {isFollowing ? (
+                                <>
+                                  <EyeOff className="h-3 w-3" />
+                                  <span>Unfollow</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Eye className="h-3 w-3" />
+                                  <span>Follow</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">
-                        {p.role}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 

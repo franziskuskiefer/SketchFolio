@@ -27,6 +27,12 @@ export interface CollabPointerPayload {
   selectedElementIds: Record<string, true>;
 }
 
+export interface CollabViewportPayload {
+  scrollX: number;
+  scrollY: number;
+  zoom: number;
+}
+
 export interface CollabInitSnapshot {
   noteName: string;
   viewBackgroundColor: string;
@@ -44,6 +50,12 @@ type CollabMessage =
       username: string;
       color: { background: string; stroke: string };
       role: CollabRole;
+    }
+  | {
+      type: 'update_profile';
+      senderId: string;
+      username: string;
+      color: { background: string; stroke: string };
     }
   | {
       type: 'roster';
@@ -75,6 +87,27 @@ type CollabMessage =
       pointer: CollabPointerPayload;
     }
   | {
+      type: 'follow';
+      senderId: string;
+      targetId: string | null;
+      action: 'FOLLOW' | 'UNFOLLOW';
+    }
+  | {
+      type: 'viewport';
+      senderId: string;
+      viewport: CollabViewportPayload;
+    }
+  | {
+      type: 'ping';
+      senderId: string;
+      ts: number;
+    }
+  | {
+      type: 'pong';
+      senderId: string;
+      ts: number;
+    }
+  | {
       type: 'leave';
       senderId: string;
     };
@@ -96,6 +129,8 @@ const PEER_ID_PREFIX = 'sketchfolio-v1-';
 const MAX_WIRE_CHUNK_CHARS = 10_000;
 const MAX_DIRECT_ENVELOPE_CHARS = 12_000;
 const BACKPRESSURE_BYTES = 512 * 1024;
+const HEARTBEAT_INTERVAL_MS = 5_000;
+const HEARTBEAT_TIMEOUT_MS = 14_000;
 
 function isWireChunkFrame(value: unknown): value is WireChunkFrame {
   if (!value || typeof value !== 'object') return false;
@@ -149,7 +184,10 @@ export interface PeerCollabCallbacks {
   onRemoteElements: (elements: readonly OrderedExcalidrawElement[], senderId: string) => void;
   onRemoteFile: (file: BinaryFileData) => void;
   onRemotePointer: (senderId: string, pointer: CollabPointerPayload) => void;
+  onRemoteViewport?: (senderId: string, viewport: CollabViewportPayload) => void;
+  onFollowedByChange?: (followerIds: string[]) => void;
   onPeerLeft: (peerId: string) => void;
+  getSelfViewport?: () => CollabViewportPayload | null;
   getHostSnapshot?: () => {
     noteName: string;
     viewBackgroundColor: string;
@@ -166,18 +204,25 @@ export class PeerCollabSession {
   readonly roomId: string;
   readonly keyString: string;
   readonly selfId: string;
-  readonly username: string;
-  readonly color: { background: string; stroke: string };
+  username: string;
+  color: { background: string; stroke: string };
 
   private peer: Peer | null = null;
   private cryptoKey: CryptoKey | null = null;
+  private leaveEnvelope: EncryptedEnvelope | null = null;
   private connections = new Map<string, DataConnection>();
   private connQueues = new Map<string, Promise<void>>();
+  private lastSeenAt = new Map<string, number>();
   private participants = new Map<string, CollabParticipant>();
+  private followedBy = new Set<string>();
+  private followingTargetId: string | null = null;
   private chunkBuffers = new Map<string, { total: number; parts: string[] }>();
   private chunkSeq = 0;
+  private heartbeatTimer: number | null = null;
   private callbacks: PeerCollabCallbacks;
   private destroyed = false;
+  private handlePageUnloadBound: () => void;
+  private handleVisibilityChangeBound: () => void;
 
   constructor(params: {
     role: CollabRole;
@@ -205,6 +250,18 @@ export class PeerCollabSession {
       role: this.role,
       isSelf: true,
     });
+
+    this.handlePageUnloadBound = () => {
+      this.sendSyncLeave();
+    };
+    this.handleVisibilityChangeBound = () => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        for (const peerId of this.connections.keys()) {
+          this.lastSeenAt.set(peerId, now);
+        }
+      }
+    };
   }
 
   async start(): Promise<void> {
@@ -214,12 +271,22 @@ export class PeerCollabSession {
 
     try {
       this.cryptoKey = await importRoomKey(this.keyString);
+      this.leaveEnvelope = await encryptPayload(this.cryptoKey, {
+        type: 'leave',
+        senderId: this.selfId,
+      } satisfies CollabMessage);
     } catch {
       this.callbacks.onStatusChange('error', 'Invalid encryption key in collaboration link.');
       return;
     }
 
     if (this.destroyed) return;
+
+    window.addEventListener('pagehide', this.handlePageUnloadBound);
+    window.addEventListener('beforeunload', this.handlePageUnloadBound);
+    document.addEventListener('visibilitychange', this.handleVisibilityChangeBound);
+
+    this.startHeartbeat();
 
     const peer = new Peer(this.selfId, {
       debug: 0,
@@ -278,24 +345,103 @@ export class PeerCollabSession {
     this.attachConnection(conn);
   }
 
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+    }
+    this.heartbeatTimer = window.setInterval(() => {
+      if (this.destroyed || document.visibilityState === 'hidden') return;
+      const now = Date.now();
+
+      for (const [peerId, conn] of Array.from(this.connections.entries())) {
+        const lastSeen = this.lastSeenAt.get(peerId) ?? now;
+        const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
+        const isPcDead =
+          pc?.connectionState === 'failed' ||
+          pc?.connectionState === 'closed' ||
+          pc?.iceConnectionState === 'failed' ||
+          pc?.iceConnectionState === 'closed';
+
+        if (!conn.open || isPcDead || now - lastSeen > HEARTBEAT_TIMEOUT_MS) {
+          this.removePeer(peerId, true);
+          try {
+            conn.close();
+          } catch {
+            // Ignore close errors
+          }
+        } else {
+          this.enqueueMessageToConn(conn, {
+            type: 'ping',
+            senderId: this.selfId,
+            ts: now,
+          });
+        }
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private removePeer(peerId: string, notifyHostDisconnect = false): void {
+    const hadConn = this.connections.delete(peerId);
+    this.connQueues.delete(peerId);
+    this.lastSeenAt.delete(peerId);
+    for (const key of Array.from(this.chunkBuffers.keys())) {
+      if (key.startsWith(`${peerId}:`)) {
+        this.chunkBuffers.delete(key);
+      }
+    }
+
+    const hadParticipant = this.participants.delete(peerId);
+    const hadFollower = this.followedBy.delete(peerId);
+    if (hadFollower) {
+      this.emitFollowedBy();
+    }
+    if (this.followingTargetId === peerId) {
+      this.followingTargetId = null;
+    }
+
+    if (hadParticipant) {
+      this.emitParticipants();
+    }
+    if (hadConn || hadParticipant) {
+      this.callbacks.onPeerLeft(peerId);
+    }
+
+    if (this.role === 'host' && (hadConn || hadParticipant)) {
+      if (notifyHostDisconnect) {
+        this.broadcastMessage({
+          type: 'leave',
+          senderId: peerId,
+        });
+      }
+      this.broadcastRoster();
+    } else if (this.role === 'guest' && hadConn && !this.destroyed) {
+      this.callbacks.onStatusChange('error', 'Disconnected from host. Your local copy is safe.');
+    }
+  }
+
   private attachConnection(conn: DataConnection): void {
     const peerId = conn.peer;
 
     const handleDisconnect = () => {
       if (this.connections.get(peerId) !== conn) return;
-      this.connections.delete(peerId);
-      this.connQueues.delete(peerId);
-      const hadParticipant = this.participants.delete(peerId);
-      if (hadParticipant) {
-        this.emitParticipants();
-      }
-      this.callbacks.onPeerLeft(peerId);
+      this.removePeer(peerId, true);
+    };
 
-      if (this.role === 'host') {
-        this.broadcastRoster();
-      } else if (!this.destroyed) {
-        this.callbacks.onStatusChange('error', 'Disconnected from host. Your local copy is safe.');
-      }
+    const watchPeerConnection = () => {
+      const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
+      if (!pc) return;
+      const checkState = () => {
+        if (
+          pc.connectionState === 'failed' ||
+          pc.connectionState === 'closed' ||
+          pc.iceConnectionState === 'failed' ||
+          pc.iceConnectionState === 'closed'
+        ) {
+          handleDisconnect();
+        }
+      };
+      pc.addEventListener('connectionstatechange', checkState);
+      pc.addEventListener('iceconnectionstatechange', checkState);
     };
 
     conn.on('open', () => {
@@ -304,6 +450,8 @@ export class PeerCollabSession {
         return;
       }
       this.connections.set(peerId, conn);
+      this.lastSeenAt.set(peerId, Date.now());
+      watchPeerConnection();
 
       this.enqueueMessageToConn(conn, {
         type: 'hello',
@@ -320,6 +468,7 @@ export class PeerCollabSession {
 
     conn.on('data', (raw) => {
       if (this.destroyed || !this.cryptoKey) return;
+      this.lastSeenAt.set(peerId, Date.now());
       if (isWireChunkFrame(raw)) {
         this.handleIncomingChunkFrame(conn, raw);
         return;
@@ -424,6 +573,25 @@ export class PeerCollabSession {
         break;
       }
 
+      case 'update_profile': {
+        if (msg.senderId === this.selfId) break;
+        const cleanName = (msg.username || 'Guest').trim().slice(0, 32) || 'Guest';
+        const existing = this.participants.get(msg.senderId);
+        this.participants.set(msg.senderId, {
+          id: msg.senderId,
+          username: cleanName,
+          color: msg.color,
+          role: existing?.role ?? 'guest',
+          isSelf: false,
+        });
+        this.emitParticipants();
+        if (this.role === 'host') {
+          this.relayEnvelopeExcept(sourceConn.peer, envelope);
+          this.broadcastRoster();
+        }
+        break;
+      }
+
       case 'roster': {
         if (this.role === 'guest') {
           const next = new Map<string, CollabParticipant>();
@@ -439,7 +607,26 @@ export class PeerCollabSession {
               isSelf: true,
             });
           }
+          const removedIds: string[] = [];
+          for (const oldId of this.participants.keys()) {
+            if (!next.has(oldId)) {
+              removedIds.push(oldId);
+            }
+          }
           this.participants = next;
+          let followerChanged = false;
+          for (const removedId of removedIds) {
+            if (this.followedBy.delete(removedId)) {
+              followerChanged = true;
+            }
+            if (this.followingTargetId === removedId) {
+              this.followingTargetId = null;
+            }
+            this.callbacks.onPeerLeft(removedId);
+          }
+          if (followerChanged) {
+            this.emitFollowedBy();
+          }
           this.emitParticipants();
         }
         break;
@@ -490,12 +677,84 @@ export class PeerCollabSession {
         break;
       }
 
-      case 'leave': {
-        this.participants.delete(msg.senderId);
-        this.emitParticipants();
-        this.callbacks.onPeerLeft(msg.senderId);
+      case 'follow': {
+        if (msg.senderId === this.selfId) break;
+        if (msg.action === 'FOLLOW' && msg.targetId === this.selfId) {
+          if (!this.followedBy.has(msg.senderId)) {
+            this.followedBy.add(msg.senderId);
+            this.emitFollowedBy();
+          }
+          const selfViewport = this.callbacks.getSelfViewport?.();
+          if (selfViewport) {
+            this.sendViewportImmediate(selfViewport, msg.senderId);
+          }
+        } else if (msg.action === 'UNFOLLOW') {
+          if (this.followedBy.delete(msg.senderId)) {
+            this.emitFollowedBy();
+          }
+        } else if (msg.action === 'FOLLOW' && msg.targetId !== this.selfId) {
+          // If this sender switched to following someone else, remove them from our followers
+          if (this.followedBy.delete(msg.senderId)) {
+            this.emitFollowedBy();
+          }
+        }
         if (this.role === 'host') {
-          this.broadcastRoster();
+          this.relayEnvelopeExcept(sourceConn.peer, envelope);
+        }
+        break;
+      }
+
+      case 'viewport': {
+        if (msg.senderId !== this.selfId && msg.viewport) {
+          this.callbacks.onRemoteViewport?.(msg.senderId, msg.viewport);
+          if (this.role === 'host') {
+            this.relayEnvelopeExcept(sourceConn.peer, envelope);
+          }
+        }
+        break;
+      }
+
+      case 'ping': {
+        if (msg.senderId !== this.selfId && sourceConn.open) {
+          this.enqueueMessageToConn(sourceConn, {
+            type: 'pong',
+            senderId: this.selfId,
+            ts: msg.ts,
+          });
+        }
+        break;
+      }
+
+      case 'pong': {
+        // lastSeenAt was already updated when frame arrived
+        break;
+      }
+
+      case 'leave': {
+        const departingId = msg.senderId;
+        if (departingId === this.selfId) break;
+        if (this.role === 'host') {
+          this.relayEnvelopeExcept(sourceConn.peer, envelope);
+          const departingConn = this.connections.get(departingId);
+          this.removePeer(departingId, false);
+          if (departingConn) {
+            try {
+              departingConn.close();
+            } catch {
+              // Ignore close errors
+            }
+          }
+        } else {
+          if (this.connections.has(departingId)) {
+            this.removePeer(departingId, false);
+          } else {
+            const hadParticipant = this.participants.delete(departingId);
+            const hadFollower = this.followedBy.delete(departingId);
+            if (hadFollower) this.emitFollowedBy();
+            if (this.followingTargetId === departingId) this.followingTargetId = null;
+            if (hadParticipant) this.emitParticipants();
+            this.callbacks.onPeerLeft(departingId);
+          }
         }
         break;
       }
@@ -597,6 +856,99 @@ export class PeerCollabSession {
     this.callbacks.onParticipantsChange(Array.from(this.participants.values()));
   }
 
+  private emitFollowedBy(): void {
+    this.callbacks.onFollowedByChange?.(Array.from(this.followedBy.values()));
+  }
+
+  private sendSyncLeave(): void {
+    if (!this.leaveEnvelope) return;
+    for (const conn of this.connections.values()) {
+      if (!conn.open) continue;
+      try {
+        conn.send(this.leaveEnvelope);
+      } catch {
+        // Ignore send errors while tearing down
+      }
+    }
+  }
+
+  private sendViewportImmediate(viewport: CollabViewportPayload, targetPeerId?: string): void {
+    if (this.connections.size === 0 || this.destroyed) return;
+    const message: CollabMessage = {
+      type: 'viewport',
+      senderId: this.selfId,
+      viewport,
+    };
+    if (targetPeerId && this.role === 'host') {
+      const targetConn = this.connections.get(targetPeerId);
+      if (targetConn && targetConn.open) {
+        this.enqueueMessageToConn(targetConn, message);
+        return;
+      }
+    }
+    this.broadcastMessage(message);
+  }
+
+  updateProfile(username: string, color: { background: string; stroke: string }): void {
+    const cleanName = username.trim().slice(0, 32) || 'Guest';
+    this.username = cleanName;
+    this.color = color;
+    this.participants.set(this.selfId, {
+      id: this.selfId,
+      username: cleanName,
+      color,
+      role: this.role,
+      isSelf: true,
+    });
+    this.emitParticipants();
+    this.broadcastMessage({
+      type: 'update_profile',
+      senderId: this.selfId,
+      username: cleanName,
+      color,
+    });
+    if (this.role === 'host') {
+      this.broadcastRoster();
+    }
+  }
+
+  setFollowing(targetId: string | null): void {
+    const nextTarget = targetId && targetId !== this.selfId ? targetId : null;
+    const prevTarget = this.followingTargetId;
+    if (prevTarget === nextTarget) return;
+
+    if (prevTarget) {
+      this.broadcastMessage({
+        type: 'follow',
+        senderId: this.selfId,
+        targetId: prevTarget,
+        action: 'UNFOLLOW',
+      });
+    }
+    this.followingTargetId = nextTarget;
+    if (nextTarget) {
+      this.broadcastMessage({
+        type: 'follow',
+        senderId: this.selfId,
+        targetId: nextTarget,
+        action: 'FOLLOW',
+      });
+    }
+  }
+
+  hasFollowers(): boolean {
+    return this.followedBy.size > 0;
+  }
+
+  broadcastViewport(viewport: CollabViewportPayload): void {
+    if (this.followedBy.size === 0 || this.connections.size === 0) return;
+    this.broadcastMessage({
+      type: 'viewport',
+      senderId: this.selfId,
+      viewport,
+    });
+  }
+
   broadcastElements(elements: readonly OrderedExcalidrawElement[]): void {
     if (elements.length === 0) return;
     this.broadcastMessage({
@@ -627,25 +979,49 @@ export class PeerCollabSession {
     if (this.destroyed) return;
     this.destroyed = true;
 
-    for (const conn of this.connections.values()) {
-      try {
-        conn.close();
-      } catch {
-        // Ignore close errors
-      }
+    window.removeEventListener('pagehide', this.handlePageUnloadBound);
+    window.removeEventListener('beforeunload', this.handlePageUnloadBound);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChangeBound);
+
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
     }
+
+    this.sendSyncLeave();
+
+    const connsToClose = Array.from(this.connections.values());
+    const peerToDestroy = this.peer;
+    this.peer = null;
     this.connections.clear();
     this.connQueues.clear();
+    this.lastSeenAt.clear();
     this.participants.clear();
+    this.followedBy.clear();
+    this.followingTargetId = null;
     this.chunkBuffers.clear();
 
-    if (this.peer) {
-      try {
-        this.peer.destroy();
-      } catch {
-        // Ignore destroy errors
+    const finishClose = () => {
+      for (const conn of connsToClose) {
+        try {
+          conn.close();
+        } catch {
+          // Ignore close errors
+        }
       }
-      this.peer = null;
+      if (peerToDestroy) {
+        try {
+          peerToDestroy.destroy();
+        } catch {
+          // Ignore destroy errors
+        }
+      }
+    };
+
+    if (connsToClose.length > 0 && this.leaveEnvelope) {
+      window.setTimeout(finishClose, 60);
+    } else {
+      finishClose();
     }
 
     this.callbacks.onStatusChange('closed', null);
