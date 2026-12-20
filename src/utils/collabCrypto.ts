@@ -1,3 +1,5 @@
+export const LIVE_SHARING_ENABLED = false;
+
 export interface CollabInviteParams {
   roomId: string;
   keyString: string;

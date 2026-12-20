@@ -76,6 +76,7 @@ import {
 } from './components/BackgroundOpsToast';
 import {
   type CollabInviteParams,
+  LIVE_SHARING_ENABLED,
   clearCollabHashFromUrl,
   parseCollabInviteFromHash,
 } from './utils/collabCrypto';
@@ -123,7 +124,7 @@ export default function App() {
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
   const [hasEnteredWorkspace, setHasEnteredWorkspace] = useState<boolean>(false);
   const [guestInvite, setGuestInvite] = useState<CollabInviteParams | null>(() =>
-    typeof window !== 'undefined' ? parseCollabInviteFromHash() : null
+    LIVE_SHARING_ENABLED && typeof window !== 'undefined' ? parseCollabInviteFromHash() : null
   );
   const [guestNoteName, setGuestNoteName] = useState<string>('Shared Note');
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
@@ -1880,6 +1881,7 @@ export default function App() {
   }, [hasEnteredWorkspace, needsAuth, rootFolderId, loadWorkspace]);
 
   useEffect(() => {
+    if (!LIVE_SHARING_ENABLED) return;
     const handleHashChange = () => {
       const invite = parseCollabInviteFromHash();
       if (invite) {

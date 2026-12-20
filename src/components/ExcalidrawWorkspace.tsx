@@ -58,6 +58,7 @@ import {
 import { buildImportedMediaPages } from '../utils/mediaImport';
 import {
   type CollabInviteParams,
+  LIVE_SHARING_ENABLED,
   buildCollabShareUrl,
   generateRoomId,
   generateRoomKeyString,
@@ -1513,7 +1514,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   );
 
   useEffect(() => {
-    if (!guestInvite) return;
+    if (!LIVE_SHARING_ENABLED || !guestInvite) return;
     startCollabSession({
       role: 'guest',
       roomId: guestInvite.roomId,
@@ -2017,10 +2018,12 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     () => (
       <>
         <MainMenu>
-          <MainMenu.DefaultItems.LiveCollaborationTrigger
-            isCollaborating={collabActive}
-            onSelect={() => setCollabModalOpen(true)}
-          />
+          {LIVE_SHARING_ENABLED && (
+            <MainMenu.DefaultItems.LiveCollaborationTrigger
+              isCollaborating={collabActive}
+              onSelect={() => setCollabModalOpen(true)}
+            />
+          )}
           <MainMenu.DefaultItems.CommandPalette />
           <MainMenu.DefaultItems.SearchMenu />
           <MainMenu.Separator />
@@ -2185,38 +2188,40 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => {
-              setPenMenuOpen(false);
-              setMoreMenuOpen(false);
-              setCollabModalOpen(true);
-            }}
-            title={
-              collabActive
-                ? `Live collaboration active (${collabParticipants.length} in room)`
-                : 'Start encrypted peer-to-peer live collaboration'
-            }
-            aria-label="Live collaboration"
-            className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-              collabActive && collabStatus === 'connected'
-                ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
-                : collabActive && collabStatus === 'error'
-                  ? 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300'
-                  : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'
-            }`}
-          >
-            <Radio
-              className={`h-3.5 w-3.5 shrink-0 ${
-                collabActive && collabStatus === 'connecting' ? 'animate-pulse' : ''
+          {LIVE_SHARING_ENABLED && (
+            <button
+              type="button"
+              onClick={() => {
+                setPenMenuOpen(false);
+                setMoreMenuOpen(false);
+                setCollabModalOpen(true);
+              }}
+              title={
+                collabActive
+                  ? `Live collaboration active (${collabParticipants.length} in room)`
+                  : 'Start encrypted peer-to-peer live collaboration'
+              }
+              aria-label="Live collaboration"
+              className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                collabActive && collabStatus === 'connected'
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : collabActive && collabStatus === 'error'
+                    ? 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300'
+                    : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'
               }`}
-            />
-            {collabActive ? (
-              <span className="font-mono tabular-nums">{collabParticipants.length}</span>
-            ) : (
-              <span className="hidden md:inline">Share</span>
-            )}
-          </button>
+            >
+              <Radio
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  collabActive && collabStatus === 'connecting' ? 'animate-pulse' : ''
+                }`}
+              />
+              {collabActive ? (
+                <span className="font-mono tabular-nums">{collabParticipants.length}</span>
+              ) : (
+                <span className="hidden md:inline">Share</span>
+              )}
+            </button>
+          )}
 
           <div className="relative shrink-0">
             <button
@@ -2775,8 +2780,8 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           initialData={initialData}
           theme={theme}
           name={note.displayName}
-          isCollaborating={collabActive}
-          onPointerUpdate={handlePointerUpdate}
+          isCollaborating={LIVE_SHARING_ENABLED && collabActive}
+          onPointerUpdate={LIVE_SHARING_ENABLED ? handlePointerUpdate : undefined}
           onChange={handleCanvasChange}
           onLibraryChange={saveLibraryItems}
           UIOptions={uiOptions}
@@ -2785,7 +2790,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         </Excalidraw>
       </div>
 
-      {collabModalOpen && (
+      {LIVE_SHARING_ENABLED && collabModalOpen && (
         <LiveShareModal
           noteName={note.displayName}
           isActive={collabActive}
