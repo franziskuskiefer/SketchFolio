@@ -131,6 +131,7 @@ const MAX_DIRECT_ENVELOPE_CHARS = 12_000;
 const BACKPRESSURE_BYTES = 512 * 1024;
 const HEARTBEAT_INTERVAL_MS = 5_000;
 const HEARTBEAT_TIMEOUT_MS = 14_000;
+const CONNECT_TIMEOUT_MS = 20_000;
 
 function isWireChunkFrame(value: unknown): value is WireChunkFrame {
   if (!value || typeof value !== 'object') return false;
@@ -155,7 +156,20 @@ const RTC_CONFIG: RTCConfiguration = {
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:openrelay.metered.ca:80' },
+    {
+      urls: [
+        'turn:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:443',
+        'turn:openrelay.metered.ca:443?transport=tcp',
+        'turns:openrelay.metered.ca:443?transport=tcp',
+      ],
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
   ],
+  iceCandidatePoolSize: 4,
 };
 
 function waitForBufferDrain(conn: DataConnection): Promise<void> {
@@ -219,6 +233,7 @@ export class PeerCollabSession {
   private chunkBuffers = new Map<string, { total: number; parts: string[] }>();
   private chunkSeq = 0;
   private heartbeatTimer: number | null = null;
+  private connectTimer: number | null = null;
   private callbacks: PeerCollabCallbacks;
   private destroyed = false;
   private handlePageUnloadBound: () => void;
@@ -330,9 +345,19 @@ export class PeerCollabSession {
         message = 'This room ID is already active in another tab.';
       } else if (errType === 'network' || errType === 'server-error') {
         message = 'Unable to reach PeerJS signaling server. Check your internet connection.';
+      } else if (errType === 'webrtc') {
+        message = 'Peer-to-peer WebRTC negotiation failed. Try retrying or switching networks.';
       }
+      this.clearConnectTimer();
       this.callbacks.onStatusChange('error', message);
     });
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer !== null) {
+      window.clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
   }
 
   private connectToHost(): void {
@@ -421,22 +446,44 @@ export class PeerCollabSession {
 
   private attachConnection(conn: DataConnection): void {
     const peerId = conn.peer;
+    let watchedPc: RTCPeerConnection | null = null;
+    let openedOnce = false;
+
+    const failBeforeOpen = (message: string) => {
+      if (this.destroyed || openedOnce) return;
+      this.clearConnectTimer();
+      try {
+        conn.close();
+      } catch {
+        // Ignore close errors
+      }
+      if (this.role === 'guest') {
+        this.callbacks.onStatusChange('error', message);
+      }
+    };
 
     const handleDisconnect = () => {
+      if (!openedOnce) {
+        failBeforeOpen(
+          'Could not establish a peer-to-peer connection across networks. Try retrying.'
+        );
+        return;
+      }
       if (this.connections.get(peerId) !== conn) return;
       this.removePeer(peerId, true);
     };
 
     const watchPeerConnection = () => {
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
-      if (!pc) return;
+      if (!pc || pc === watchedPc) return;
+      watchedPc = pc;
       const checkState = () => {
-        if (
+        const failed =
           pc.connectionState === 'failed' ||
           pc.connectionState === 'closed' ||
           pc.iceConnectionState === 'failed' ||
-          pc.iceConnectionState === 'closed'
-        ) {
+          pc.iceConnectionState === 'closed';
+        if (failed) {
           handleDisconnect();
         }
       };
@@ -444,11 +491,32 @@ export class PeerCollabSession {
       pc.addEventListener('iceconnectionstatechange', checkState);
     };
 
+    if (this.role === 'guest') {
+      this.clearConnectTimer();
+      this.connectTimer = window.setTimeout(() => {
+        if (!conn.open && !openedOnce && !this.destroyed) {
+          failBeforeOpen(
+            'Timed out connecting to host. One network may block peer-to-peer connections — try retrying.'
+          );
+        }
+      }, CONNECT_TIMEOUT_MS);
+    }
+
+    // Attach pre-open ICE listeners so cross-network failures report quickly
+    conn.on('iceStateChanged', (state: RTCIceConnectionState) => {
+      if (state === 'failed' || state === 'closed') {
+        handleDisconnect();
+      }
+    });
+    watchPeerConnection();
+
     conn.on('open', () => {
       if (this.destroyed) {
         conn.close();
         return;
       }
+      openedOnce = true;
+      this.clearConnectTimer();
       this.connections.set(peerId, conn);
       this.lastSeenAt.set(peerId, Date.now());
       watchPeerConnection();
@@ -987,6 +1055,7 @@ export class PeerCollabSession {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    this.clearConnectTimer();
 
     this.sendSyncLeave();
 

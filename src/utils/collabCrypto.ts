@@ -29,7 +29,7 @@ function base64UrlToBytes(input: string): Uint8Array {
 export function generateRoomId(): string {
   const bytes = new Uint8Array(12);
   crypto.getRandomValues(bytes);
-  return bytesToBase64Url(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export function generateRoomKeyString(): string {
