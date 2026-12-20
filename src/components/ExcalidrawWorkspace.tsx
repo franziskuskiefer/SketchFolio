@@ -53,6 +53,7 @@ const ONE_FINGER_PAN_STORAGE_KEY = 'sketchfolio_pen_one_finger_pan';
 const AUTO_HIDE_PANEL_STORAGE_KEY = 'sketchfolio_auto_hide_style_panel';
 const SPEN_BUTTON_ERASER_STORAGE_KEY = 'sketchfolio_spen_button_eraser';
 const DEFAULT_PEN_WIDTH = 0.4;
+let sessionPenDetected = false;
 const PEN_WIDTH_PRESETS = [
   { label: '0.25', title: 'Ultra fine nib (~1.1px)', value: 0.25 },
   { label: '0.4', title: 'Fine handwriting (~1.7px)', value: 0.4 },
@@ -213,6 +214,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const spenHoverButtonDownRef = useRef<boolean>(false);
   const lastSpenToggleAtRef = useRef<number>(0);
   const hoverLeaveTimerRef = useRef<number | null>(null);
+  const autoSwitchToFreedrawRef = useRef<boolean>(!sessionPenDetected);
   const repatchedPenEventsRef = useRef<WeakSet<Event>>(new WeakSet());
   const panStateRef = useRef<{
     pointerId: number;
@@ -458,6 +460,24 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         clearHoverLeaveTimer();
         activePenPointersRef.current.add(e.pointerId);
         resetPanGesture();
+        sessionPenDetected = true;
+        if (
+          e.target instanceof HTMLCanvasElement &&
+          autoSwitchToFreedrawRef.current
+        ) {
+          autoSwitchToFreedrawRef.current = false;
+          const api = excalidrawAPIRef.current;
+          if (api) {
+            const appState = api.getAppState();
+            if (
+              !appState.viewModeEnabled &&
+              !appState.editingTextElement &&
+              appState.activeTool.type === 'hand'
+            ) {
+              api.setActiveTool({ type: 'freedraw' });
+            }
+          }
+        }
         if (
           e.target instanceof HTMLCanvasElement &&
           autoHideStylePanelRef.current &&
@@ -550,6 +570,25 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         if (e.buttons === 0 && activePenPointersRef.current.has(e.pointerId)) {
           activePenPointersRef.current.delete(e.pointerId);
         }
+
+        const api = excalidrawAPIRef.current;
+        sessionPenDetected = true;
+        if (
+          autoSwitchToFreedrawRef.current &&
+          e.target instanceof HTMLCanvasElement &&
+          api
+        ) {
+          autoSwitchToFreedrawRef.current = false;
+          const appState = api.getAppState();
+          if (
+            !appState.viewModeEnabled &&
+            !appState.editingTextElement &&
+            appState.activeTool.type === 'hand'
+          ) {
+            api.setActiveTool({ type: 'freedraw' });
+          }
+        }
+
         if (!spenButtonEraserRef.current) return;
         const isContact = activePenPointersRef.current.size > 0;
         const isExplicitBarrelOrEraser = (e.buttons & 2) !== 0 || (e.buttons & 32) !== 0;
@@ -559,7 +598,6 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           lastSpenBarrelAtRef.current = Date.now();
         }
 
-        const api = excalidrawAPIRef.current;
         if (!api) return;
 
         if (isContact) {
@@ -806,6 +844,13 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
   const initialData = useMemo(() => {
     const libraryItems = loadSavedLibraryItems();
+    const defaultToolType: 'freedraw' | 'hand' = sessionPenDetected ? 'freedraw' : 'hand';
+    const defaultActiveTool: AppState['activeTool'] = {
+      type: defaultToolType,
+      customType: null,
+      locked: false,
+      lastActiveTool: null,
+    };
     try {
       const parsed = JSON.parse(sourceJson);
       const restored = restore(
@@ -822,6 +867,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         elements: restored.elements,
         appState: {
           ...restored.appState,
+          activeTool: defaultActiveTool,
           currentItemStrokeWidth: penWidthRef.current,
           theme,
         },
@@ -833,6 +879,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         elements: [],
         appState: {
           viewBackgroundColor: '#ffffff',
+          activeTool: defaultActiveTool,
           currentItemStrokeWidth: penWidthRef.current,
           theme,
         },
@@ -842,6 +889,10 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     }
     // Re-compute only when switching notes or explicitly discarding edits
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [note.id, discardVersion]);
+
+  useEffect(() => {
+    autoSwitchToFreedrawRef.current = !sessionPenDetected;
   }, [note.id, discardVersion]);
 
   useEffect(() => {
@@ -1207,6 +1258,9 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const handleCanvasChange = useCallback(
     (elements: readonly ExcalidrawElement[], appState: AppState, files: BinaryFiles) => {
       syncDesktopStylePanelPresence();
+      if (autoSwitchToFreedrawRef.current && appState.activeTool.type !== 'hand') {
+        autoSwitchToFreedrawRef.current = false;
+      }
       if (
         typeof appState.currentItemStrokeWidth === 'number' &&
         Math.abs(appState.currentItemStrokeWidth - penWidthRef.current) > 0.001

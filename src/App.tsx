@@ -70,6 +70,10 @@ import {
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { PWAUpdateButton } from './components/PWAUpdateButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import {
+  BackgroundOpsToast,
+  type BackgroundOperation,
+} from './components/BackgroundOpsToast';
 import { checkForPWAUpdate } from './hooks/usePWAUpdate';
 
 type ModalState =
@@ -150,7 +154,7 @@ export default function App() {
   const [saveErrorByNote, setSaveErrorByNote] = useState<Record<string, string | null>>({});
   const [modal, setModal] = useState<ModalState>({ type: 'none' });
   const [conflictAction, setConflictAction] = useState<ConflictResolutionChoice | null>(null);
-  const [isMutating, setIsMutating] = useState(false);
+  const [backgroundOps, setBackgroundOps] = useState<BackgroundOperation[]>([]);
   const [isImportingFiles, setIsImportingFiles] = useState(false);
   const [importProgressLabel, setImportProgressLabel] = useState<string | null>(null);
 
@@ -158,6 +162,9 @@ export default function App() {
 
   const latestDraftsRef = useRef<Record<string, PendingNoteDraft>>({});
   const autosaveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const bgOpTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const bgOpCounterRef = useRef(0);
+  const inFlightMutationCountRef = useRef(0);
   const inFlightSaveRef = useRef<Set<string>>(new Set());
   const conflictNoteIdsRef = useRef<Set<string>>(new Set());
   const autosaveEnabledRef = useRef(autosaveEnabled);
@@ -168,6 +175,8 @@ export default function App() {
   userEmailRef.current = user?.email ?? null;
   const activeNoteIdRef = useRef(activeNoteId);
   activeNoteIdRef.current = activeNoteId;
+  const selectedContainerIdRef = useRef(selectedContainerId);
+  selectedContainerIdRef.current = selectedContainerId;
   const rootFolderIdRef = useRef(rootFolderId);
   rootFolderIdRef.current = rootFolderId;
   const itemsRef = useRef(items);
@@ -178,17 +187,90 @@ export default function App() {
   const syncInFlightRef = useRef<boolean>(false);
   const lastBackgroundSyncAtRef = useRef<number>(0);
 
+  const dismissBackgroundOp = useCallback((id: string) => {
+    const existingTimer = bgOpTimersRef.current.get(id);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      bgOpTimersRef.current.delete(id);
+    }
+    setBackgroundOps((prev) => prev.filter((op) => op.id !== id));
+  }, []);
+
+  const startBackgroundOp = useCallback((label: string): string => {
+    const id = `bg-op-${++bgOpCounterRef.current}`;
+    setBackgroundOps((prev) => [...prev, { id, status: 'running', label }]);
+    return id;
+  }, []);
+
+  const finishBackgroundOp = useCallback(
+    (
+      id: string,
+      label: string,
+      extra?: { actionLabel?: string; onAction?: () => void }
+    ) => {
+      setBackgroundOps((prev) =>
+        prev.map((op) =>
+          op.id === id
+            ? {
+                ...op,
+                status: 'done',
+                label,
+                detail: undefined,
+                actionLabel: extra?.actionLabel,
+                onAction: extra?.onAction,
+              }
+            : op
+        )
+      );
+      const existingTimer = bgOpTimersRef.current.get(id);
+      if (existingTimer) clearTimeout(existingTimer);
+      const timer = setTimeout(() => {
+        bgOpTimersRef.current.delete(id);
+        setBackgroundOps((prev) => prev.filter((op) => op.id !== id));
+      }, extra?.actionLabel ? 6000 : 3000);
+      bgOpTimersRef.current.set(id, timer);
+    },
+    []
+  );
+
+  const failBackgroundOp = useCallback((id: string, label: string, detail?: string) => {
+    const existingTimer = bgOpTimersRef.current.get(id);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      bgOpTimersRef.current.delete(id);
+    }
+    setBackgroundOps((prev) =>
+      prev.map((op) =>
+        op.id === id
+          ? {
+              ...op,
+              status: 'error',
+              label,
+              detail,
+              actionLabel: undefined,
+              onAction: undefined,
+            }
+          : op
+      )
+    );
+  }, []);
+
   useEffect(() => {
     window.localStorage.setItem('sketchfolio_autosave', String(autosaveEnabled));
   }, [autosaveEnabled]);
 
   useEffect(() => {
     const timers = autosaveTimersRef.current;
+    const bgTimers = bgOpTimersRef.current;
     return () => {
       for (const timer of timers.values()) {
         clearTimeout(timer);
       }
       timers.clear();
+      for (const timer of bgTimers.values()) {
+        clearTimeout(timer);
+      }
+      bgTimers.clear();
     };
   }, []);
 
@@ -728,6 +810,11 @@ export default function App() {
       clearTimeout(timer);
     }
     autosaveTimersRef.current.clear();
+    for (const timer of bgOpTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    bgOpTimersRef.current.clear();
+    setBackgroundOps([]);
     conflictNoteIdsRef.current.clear();
     latestDraftsRef.current = {};
     await clearAllPendingDraftBackups();
@@ -943,6 +1030,72 @@ export default function App() {
     return Math.max(0, collectSubtreeIds(itemId).size - 1);
   };
 
+  const insertItemOptimistically = useCallback(
+    (created: WorkspaceItem, currentRootId: string) => {
+      setItems((prev) => {
+        const next: Record<string, WorkspaceItem> = {
+          ...prev,
+          [created.id]: created,
+        };
+        if (created.parentId && created.parentId !== currentRootId && prev[created.parentId]) {
+          const parent = prev[created.parentId];
+          if (!parent.childrenIds.includes(created.id)) {
+            next[created.parentId] = {
+              ...parent,
+              childrenIds: [...parent.childrenIds, created.id],
+            };
+          }
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const reconcileAfterBackgroundMutation = useCallback(
+    async (token: string, expectedRootId: string) => {
+      if (
+        inFlightMutationCountRef.current > 0 ||
+        syncInFlightRef.current ||
+        !expectedRootId ||
+        rootFolderIdRef.current !== expectedRootId
+      ) {
+        return;
+      }
+      try {
+        const refreshed = await listWorkspaceItems(token, expectedRootId);
+        if (
+          inFlightMutationCountRef.current === 0 &&
+          rootFolderIdRef.current === expectedRootId
+        ) {
+          setItems(refreshed);
+        }
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          invalidateAccessToken();
+          setNeedsAuth(true);
+          setAuthError(err.message);
+        }
+      }
+    },
+    []
+  );
+
+  const reportBackgroundError = useCallback(
+    (opId: string, failureLabel: string, err: unknown) => {
+      if (err instanceof DriveAuthError) {
+        invalidateAccessToken();
+        setNeedsAuth(true);
+        setAuthError(err.message);
+        failBackgroundOp(opId, failureLabel, 'Session expired — tap Reconnect Drive.');
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Google Drive operation failed.';
+      failBackgroundOp(opId, failureLabel, msg);
+    },
+    [failBackgroundOp]
+  );
+
   const handleCreateItem = async (payload: {
     kind: ItemKind;
     name: string;
@@ -953,47 +1106,77 @@ export default function App() {
     const token = requireToken();
     if (!token) return;
 
-    setIsMutating(true);
-    setWorkspaceError(null);
-    try {
-      let created: WorkspaceItem;
-      if (payload.kind === 'note') {
-        const { json, elementsCount } = createNoteJsonFromTemplate(
-          payload.templateId ?? 'blank',
-          payload.name
-        );
-        created = await createDriveNote(
-          token,
-          payload.name,
-          payload.parentId,
-          json,
-          elementsCount
-        );
-        loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
-        setNoteContents((prev) => ({ ...prev, [created.id]: json }));
-        setActiveNoteId(created.id);
-        if (!isWideLandscape) {
-          setSidebarOpen(false);
-        }
-      } else {
-        created = await createDriveNotebook(
-          token,
-          payload.name,
-          payload.parentId,
-          payload.color
-        );
-        setSelectedContainerId(created.id);
-        setActiveNoteId(null);
-      }
+    const currentRootId = rootFolderIdRef.current;
+    const initialActiveId = activeNoteIdRef.current;
+    const initialContainerId = selectedContainerIdRef.current;
+    const displayName =
+      payload.name.trim() || (payload.kind === 'note' ? 'Untitled Note' : 'Untitled Notebook');
 
-      const refreshed = await listWorkspaceItems(token, rootFolderId);
-      setItems(refreshed);
-      setModal({ type: 'none' });
-    } catch (err) {
-      handleDriveFailure(err);
-    } finally {
-      setIsMutating(false);
-    }
+    setWorkspaceError(null);
+    setModal({ type: 'none' });
+
+    const opId = startBackgroundOp(
+      `Creating ${payload.kind === 'note' ? 'note' : 'notebook'} "${displayName}"...`
+    );
+    inFlightMutationCountRef.current += 1;
+
+    void (async () => {
+      try {
+        if (payload.kind === 'note') {
+          const { json, elementsCount } = createNoteJsonFromTemplate(
+            payload.templateId ?? 'blank',
+            payload.name
+          );
+          const created = await createDriveNote(
+            token,
+            payload.name,
+            payload.parentId,
+            json,
+            elementsCount
+          );
+          if (rootFolderIdRef.current !== currentRootId) return;
+          loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
+          setNoteContents((prev) => ({ ...prev, [created.id]: json }));
+          insertItemOptimistically(created, currentRootId);
+
+          if (activeNoteIdRef.current === initialActiveId) {
+            setActiveNoteId(created.id);
+            setSelectedContainerId(created.parentId || currentRootId);
+            if (!isWideLandscape) {
+              setSidebarOpen(false);
+            }
+            finishBackgroundOp(opId, `Created "${created.displayName}"`);
+          } else {
+            finishBackgroundOp(opId, `Created "${created.displayName}"`, {
+              actionLabel: 'Open',
+              onAction: () => void handleSelectNote(created.id),
+            });
+          }
+        } else {
+          const created = await createDriveNotebook(
+            token,
+            payload.name,
+            payload.parentId,
+            payload.color
+          );
+          if (rootFolderIdRef.current !== currentRootId) return;
+          insertItemOptimistically(created, currentRootId);
+          if (
+            activeNoteIdRef.current === initialActiveId &&
+            selectedContainerIdRef.current === initialContainerId
+          ) {
+            setSelectedContainerId(created.id);
+            setActiveNoteId(null);
+          }
+          finishBackgroundOp(opId, `Created "${created.displayName}"`);
+        }
+      } catch (err) {
+        reportBackgroundError(opId, `Failed to create "${displayName}"`, err);
+      } finally {
+        inFlightMutationCountRef.current = Math.max(0, inFlightMutationCountRef.current - 1);
+        void reconcileAfterBackgroundMutation(token, currentRootId);
+      }
+    })();
   };
 
   const handleConfirmRename = async (
@@ -1004,36 +1187,139 @@ export default function App() {
     const token = requireToken();
     if (!token) return;
 
-    setIsMutating(true);
+    const currentRootId = rootFolderIdRef.current;
+    const trimmedName = newName.trim() || item.displayName;
+    const prevSnapshot = itemsRef.current[item.id];
+
     setWorkspaceError(null);
-    try {
-      await renameDriveItem(token, item, newName, newColor);
-      const refreshed = await listWorkspaceItems(token, rootFolderId);
-      setItems(refreshed);
-      setModal({ type: 'none' });
-    } catch (err) {
-      handleDriveFailure(err);
-    } finally {
-      setIsMutating(false);
-    }
+    setModal({ type: 'none' });
+
+    // Optimistic update
+    setItems((prev) => {
+      const current = prev[item.id];
+      if (!current) return prev;
+      return {
+        ...prev,
+        [item.id]: {
+          ...current,
+          displayName: trimmedName,
+          name: item.kind === 'note' ? `${trimmedName}.excalidraw` : trimmedName,
+          color: item.kind === 'notebook' ? (newColor ?? current.color) : current.color,
+        },
+      };
+    });
+
+    const opId = startBackgroundOp(`Renaming "${item.displayName}"...`);
+    inFlightMutationCountRef.current += 1;
+
+    void (async () => {
+      try {
+        const updated = await renameDriveItem(token, item, newName, newColor);
+        if (rootFolderIdRef.current !== currentRootId) return;
+        setItems((prev) => {
+          const current = prev[item.id];
+          if (!current) return prev;
+          return {
+            ...prev,
+            [item.id]: {
+              ...current,
+              name: updated.name,
+              displayName: updated.displayName,
+              modifiedTime: updated.modifiedTime,
+              color: updated.color,
+            },
+          };
+        });
+        finishBackgroundOp(opId, `Renamed to "${updated.displayName}"`);
+      } catch (err) {
+        if (rootFolderIdRef.current === currentRootId && prevSnapshot) {
+          setItems((prev) => ({
+            ...prev,
+            [item.id]: prevSnapshot,
+          }));
+        }
+        reportBackgroundError(opId, `Failed to rename "${item.displayName}"`, err);
+      } finally {
+        inFlightMutationCountRef.current = Math.max(0, inFlightMutationCountRef.current - 1);
+        void reconcileAfterBackgroundMutation(token, currentRootId);
+      }
+    })();
   };
 
   const handleConfirmMove = async (item: WorkspaceItem, newParentId: string) => {
     const token = requireToken();
     if (!token) return;
 
-    setIsMutating(true);
+    const currentRootId = rootFolderIdRef.current;
+    const oldParentId = item.parentId;
+    const prevSnapshot = itemsRef.current;
+    const destName =
+      newParentId === currentRootId
+        ? 'All Notebooks'
+        : itemsRef.current[newParentId]?.displayName ?? 'destination';
+
     setWorkspaceError(null);
-    try {
-      await moveDriveItem(token, item.id, item.parentId, newParentId);
-      const refreshed = await listWorkspaceItems(token, rootFolderId);
-      setItems(refreshed);
-      setModal({ type: 'none' });
-    } catch (err) {
-      handleDriveFailure(err);
-    } finally {
-      setIsMutating(false);
-    }
+    setModal({ type: 'none' });
+
+    // Optimistic update
+    setItems((prev) => {
+      const current = prev[item.id];
+      if (!current) return prev;
+      const next: Record<string, WorkspaceItem> = {
+        ...prev,
+        [item.id]: {
+          ...current,
+          parentId: newParentId,
+        },
+      };
+      if (oldParentId && oldParentId !== currentRootId && prev[oldParentId]) {
+        next[oldParentId] = {
+          ...prev[oldParentId],
+          childrenIds: prev[oldParentId].childrenIds.filter((id) => id !== item.id),
+        };
+      }
+      if (newParentId && newParentId !== currentRootId && prev[newParentId]) {
+        const destChildren = prev[newParentId].childrenIds;
+        if (!destChildren.includes(item.id)) {
+          next[newParentId] = {
+            ...prev[newParentId],
+            childrenIds: [...destChildren, item.id],
+          };
+        }
+      }
+      return next;
+    });
+
+    const opId = startBackgroundOp(`Moving "${item.displayName}"...`);
+    inFlightMutationCountRef.current += 1;
+
+    void (async () => {
+      try {
+        const { modifiedTime } = await moveDriveItem(token, item.id, oldParentId, newParentId);
+        if (rootFolderIdRef.current !== currentRootId) return;
+        setItems((prev) => {
+          const current = prev[item.id];
+          if (!current) return prev;
+          return {
+            ...prev,
+            [item.id]: {
+              ...current,
+              parentId: newParentId,
+              modifiedTime,
+            },
+          };
+        });
+        finishBackgroundOp(opId, `Moved "${item.displayName}" to ${destName}`);
+      } catch (err) {
+        if (rootFolderIdRef.current === currentRootId) {
+          setItems(prevSnapshot);
+        }
+        reportBackgroundError(opId, `Failed to move "${item.displayName}"`, err);
+      } finally {
+        inFlightMutationCountRef.current = Math.max(0, inFlightMutationCountRef.current - 1);
+        void reconcileAfterBackgroundMutation(token, currentRootId);
+      }
+    })();
   };
 
   const handleConfirmDelete = async () => {
@@ -1042,37 +1328,78 @@ export default function App() {
     if (!token) return;
 
     const target = modal.item;
+    const currentRootId = rootFolderIdRef.current;
     const affectedIds = collectSubtreeIds(target.id);
+    const prevItemsSnapshot = itemsRef.current;
+    const prevActiveNoteId = activeNoteId;
+    const prevSelectedContainerId = selectedContainerId;
+
     for (const id of affectedIds) {
       clearNoteAutosaveTimer(id);
       delete latestDraftsRef.current[id];
     }
 
-    setIsMutating(true);
     setWorkspaceError(null);
-    try {
-      await trashDriveItem(token, target.id);
-      if (activeNoteId && affectedIds.has(activeNoteId)) {
-        setActiveNoteId(null);
-      }
-      if (selectedContainerId && affectedIds.has(selectedContainerId)) {
-        setSelectedContainerId(target.parentId || rootFolderId);
-      }
-      setDrafts((prev) => {
-        const next = { ...prev };
-        for (const id of affectedIds) {
-          delete next[id];
-        }
-        return next;
-      });
-      const refreshed = await listWorkspaceItems(token, rootFolderId);
-      setItems(refreshed);
-      setModal({ type: 'none' });
-    } catch (err) {
-      handleDriveFailure(err);
-    } finally {
-      setIsMutating(false);
+    setModal({ type: 'none' });
+
+    if (activeNoteId && affectedIds.has(activeNoteId)) {
+      setActiveNoteId(null);
     }
+    if (selectedContainerId && affectedIds.has(selectedContainerId)) {
+      setSelectedContainerId(target.parentId || currentRootId);
+    }
+    setDrafts((prev) => {
+      const next = { ...prev };
+      for (const id of affectedIds) {
+        delete next[id];
+      }
+      return next;
+    });
+
+    // Optimistic removal
+    setItems((prev) => {
+      const next: Record<string, WorkspaceItem> = {};
+      for (const [id, entry] of Object.entries(prev)) {
+        if (affectedIds.has(id)) continue;
+        if (entry.childrenIds.some((childId) => affectedIds.has(childId))) {
+          next[id] = {
+            ...entry,
+            childrenIds: entry.childrenIds.filter((childId) => !affectedIds.has(childId)),
+          };
+        } else {
+          next[id] = entry;
+        }
+      }
+      return next;
+    });
+
+    const opId = startBackgroundOp(`Deleting "${target.displayName}"...`);
+    inFlightMutationCountRef.current += 1;
+
+    void (async () => {
+      try {
+        await trashDriveItem(token, target.id);
+        for (const id of affectedIds) {
+          void deletePendingDraftBackup(id);
+        }
+        if (rootFolderIdRef.current !== currentRootId) return;
+        finishBackgroundOp(opId, `Moved "${target.displayName}" to Trash`);
+      } catch (err) {
+        if (rootFolderIdRef.current === currentRootId) {
+          setItems(prevItemsSnapshot);
+          if (prevActiveNoteId && affectedIds.has(prevActiveNoteId) && !activeNoteIdRef.current) {
+            setActiveNoteId(prevActiveNoteId);
+          }
+          if (prevSelectedContainerId && affectedIds.has(prevSelectedContainerId)) {
+            setSelectedContainerId(prevSelectedContainerId);
+          }
+        }
+        reportBackgroundError(opId, `Failed to delete "${target.displayName}"`, err);
+      } finally {
+        inFlightMutationCountRef.current = Math.max(0, inFlightMutationCountRef.current - 1);
+        void reconcileAfterBackgroundMutation(token, currentRootId);
+      }
+    })();
   };
 
   const handleConfirmDuplicate = async () => {
@@ -1081,44 +1408,61 @@ export default function App() {
     if (!token) return;
 
     const sourceNote = modal.note;
-    setIsMutating(true);
-    setWorkspaceError(null);
-    try {
-      const json =
-        drafts[sourceNote.id]?.serializedJson ??
-        noteContents[sourceNote.id] ??
-        (await getDriveNoteContent(token, sourceNote.id));
-      let elementsCount = sourceNote.elementsCount ?? 0;
-      try {
-        const parsed = JSON.parse(json);
-        if (Array.isArray(parsed.elements)) {
-          elementsCount = parsed.elements.filter((el: { isDeleted?: boolean }) => !el.isDeleted).length;
-        }
-      } catch {
-        // Fallback to existing count
-      }
+    const currentRootId = rootFolderIdRef.current;
+    const initialActiveId = activeNoteIdRef.current;
+    const cachedJson =
+      drafts[sourceNote.id]?.serializedJson ?? noteContents[sourceNote.id] ?? null;
 
-      const created = await createDriveNote(
-        token,
-        `${sourceNote.displayName} (Copy)`,
-        sourceNote.parentId,
-        json,
-        elementsCount
-      );
-      loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
-      setNoteContents((prev) => ({ ...prev, [created.id]: json }));
-      const refreshed = await listWorkspaceItems(token, rootFolderId);
-      setItems(refreshed);
-      setActiveNoteId(created.id);
-      if (!isWideLandscape) {
-        setSidebarOpen(false);
+    setWorkspaceError(null);
+    setModal({ type: 'none' });
+
+    const opId = startBackgroundOp(`Duplicating "${sourceNote.displayName}"...`);
+    inFlightMutationCountRef.current += 1;
+
+    void (async () => {
+      try {
+        const json = cachedJson ?? (await getDriveNoteContent(token, sourceNote.id));
+        let elementsCount = sourceNote.elementsCount ?? 0;
+        try {
+          const parsed = JSON.parse(json);
+          if (Array.isArray(parsed.elements)) {
+            elementsCount = parsed.elements.filter((el: { isDeleted?: boolean }) => !el.isDeleted).length;
+          }
+        } catch {
+          // Fallback to existing count
+        }
+
+        const created = await createDriveNote(
+          token,
+          `${sourceNote.displayName} (Copy)`,
+          sourceNote.parentId,
+          json,
+          elementsCount
+        );
+        if (rootFolderIdRef.current !== currentRootId) return;
+        loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
+        setNoteContents((prev) => ({ ...prev, [created.id]: json }));
+        insertItemOptimistically(created, currentRootId);
+
+        if (activeNoteIdRef.current === initialActiveId) {
+          setActiveNoteId(created.id);
+          if (!isWideLandscape) {
+            setSidebarOpen(false);
+          }
+          finishBackgroundOp(opId, `Created "${created.displayName}"`);
+        } else {
+          finishBackgroundOp(opId, `Created "${created.displayName}"`, {
+            actionLabel: 'Open',
+            onAction: () => void handleSelectNote(created.id),
+          });
+        }
+      } catch (err) {
+        reportBackgroundError(opId, `Failed to duplicate "${sourceNote.displayName}"`, err);
+      } finally {
+        inFlightMutationCountRef.current = Math.max(0, inFlightMutationCountRef.current - 1);
+        void reconcileAfterBackgroundMutation(token, currentRootId);
       }
-      setModal({ type: 'none' });
-    } catch (err) {
-      handleDriveFailure(err);
-    } finally {
-      setIsMutating(false);
-    }
+    })();
   };
 
   const handleImportFiles = async (files: FileList, parentId: string) => {
@@ -1186,30 +1530,49 @@ export default function App() {
     const token = requireToken();
     if (!token) return;
 
-    setIsMutating(true);
+    const { fileName, parentId, contentJson, elementsCount } = modal;
+    const currentRootId = rootFolderIdRef.current;
+    const initialActiveId = activeNoteIdRef.current;
+
     setWorkspaceError(null);
-    try {
-      const created = await createDriveNote(
-        token,
-        modal.fileName,
-        modal.parentId,
-        modal.contentJson,
-        modal.elementsCount
-      );
-      loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
-      setNoteContents((prev) => ({ ...prev, [created.id]: modal.contentJson }));
-      const refreshed = await listWorkspaceItems(token, rootFolderId);
-      setItems(refreshed);
-      setActiveNoteId(created.id);
-      if (!isWideLandscape) {
-        setSidebarOpen(false);
+    setModal({ type: 'none' });
+
+    const opId = startBackgroundOp(`Uploading "${fileName}"...`);
+    inFlightMutationCountRef.current += 1;
+
+    void (async () => {
+      try {
+        const created = await createDriveNote(
+          token,
+          fileName,
+          parentId,
+          contentJson,
+          elementsCount
+        );
+        if (rootFolderIdRef.current !== currentRootId) return;
+        loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
+        setNoteContents((prev) => ({ ...prev, [created.id]: contentJson }));
+        insertItemOptimistically(created, currentRootId);
+
+        if (activeNoteIdRef.current === initialActiveId) {
+          setActiveNoteId(created.id);
+          if (!isWideLandscape) {
+            setSidebarOpen(false);
+          }
+          finishBackgroundOp(opId, `Uploaded "${created.displayName}"`);
+        } else {
+          finishBackgroundOp(opId, `Uploaded "${created.displayName}"`, {
+            actionLabel: 'Open',
+            onAction: () => void handleSelectNote(created.id),
+          });
+        }
+      } catch (err) {
+        reportBackgroundError(opId, `Failed to upload "${fileName}"`, err);
+      } finally {
+        inFlightMutationCountRef.current = Math.max(0, inFlightMutationCountRef.current - 1);
+        void reconcileAfterBackgroundMutation(token, currentRootId);
       }
-      setModal({ type: 'none' });
-    } catch (err) {
-      handleDriveFailure(err);
-    } finally {
-      setIsMutating(false);
-    }
+    })();
   };
 
   const dirtyNoteIds = useMemo(() => new Set(Object.keys(drafts)), [drafts]);
@@ -1847,7 +2210,7 @@ export default function App() {
           initialParentId={modal.parentId}
           rootFolderId={rootFolderId}
           items={items}
-          isSubmitting={isMutating}
+          isSubmitting={false}
           onClose={() => setModal({ type: 'none' })}
           onCreate={handleCreateItem}
         />
@@ -1856,7 +2219,7 @@ export default function App() {
       {modal.type === 'rename' && (
         <RenameItemModal
           item={modal.item}
-          isSubmitting={isMutating}
+          isSubmitting={false}
           onClose={() => setModal({ type: 'none' })}
           onConfirmRename={handleConfirmRename}
         />
@@ -1867,7 +2230,7 @@ export default function App() {
           item={modal.item}
           rootFolderId={rootFolderId}
           items={items}
-          isSubmitting={isMutating}
+          isSubmitting={false}
           onClose={() => setModal({ type: 'none' })}
           onConfirmMove={handleConfirmMove}
         />
@@ -1883,7 +2246,7 @@ export default function App() {
           }
           confirmLabel="Delete"
           tone="danger"
-          isSubmitting={isMutating}
+          isSubmitting={false}
           errorMessage={workspaceError}
           onClose={() => {
             setWorkspaceError(null);
@@ -1924,7 +2287,7 @@ export default function App() {
           description={`Create a new copy "${modal.note.displayName} (Copy)" inside the same Google Drive location?`}
           confirmLabel="Create Copy"
           tone="primary"
-          isSubmitting={isMutating}
+          isSubmitting={false}
           errorMessage={
             needsAuth
               ? authError || 'Google Drive session expired. Reconnect Drive, then try again.'
@@ -1951,7 +2314,7 @@ export default function App() {
           }
           confirmLabel="Upload to Drive"
           tone="primary"
-          isSubmitting={isMutating}
+          isSubmitting={false}
           errorMessage={
             needsAuth
               ? authError || 'Google Drive session expired — reconnect Drive, then tap Upload to Drive.'
@@ -1989,6 +2352,7 @@ export default function App() {
         />
       )}
 
+      <BackgroundOpsToast operations={backgroundOps} onDismiss={dismissBackgroundOp} />
       <OfflineIndicator />
     </div>
   );
