@@ -9,6 +9,7 @@ import {
   newElementWith,
   reconcileElements,
   restore,
+  restoreElements,
   serializeAsJSON,
 } from '@excalidraw/excalidraw';
 import type {
@@ -1155,34 +1156,57 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           getHostSnapshot: () => {
             const currentApi = excalidrawAPIRef.current;
             if (!currentApi) return null;
+            const appState = currentApi.getAppState();
             return {
               noteName: noteNameRef.current,
-              viewBackgroundColor: currentApi.getAppState().viewBackgroundColor || '#ffffff',
+              viewBackgroundColor: appState.viewBackgroundColor || '#ffffff',
               elements: currentApi.getSceneElementsIncludingDeleted() as readonly OrderedExcalidrawElement[],
               files: currentApi.getFiles(),
+              scrollX: appState.scrollX,
+              scrollY: appState.scrollY,
+              zoom: appState.zoom.value,
             };
           },
           onInitReceived: (snapshot) => {
             if (collabSessionRef.current !== session) return;
             onGuestNoteNameChangeRef.current?.(snapshot.noteName);
-            syncCollabSentState(snapshot.elements);
+            const restoredElements = restoreElements(snapshot.elements, null, {
+              repairBindings: true,
+            });
+            syncCollabSentState(restoredElements);
             const currentApi = excalidrawAPIRef.current;
             if (!currentApi) {
               pendingGuestInitRef.current = {
-                elements: snapshot.elements,
+                elements: restoredElements,
                 viewBackgroundColor: snapshot.viewBackgroundColor,
                 noteName: snapshot.noteName,
               };
               return;
             }
+            const currentAppState = currentApi.getAppState();
+            const nextScrollX =
+              typeof snapshot.scrollX === 'number' && typeof snapshot.scrollY === 'number'
+                ? snapshot.scrollX
+                : currentAppState.scrollX;
+            const nextScrollY =
+              typeof snapshot.scrollX === 'number' && typeof snapshot.scrollY === 'number'
+                ? snapshot.scrollY
+                : currentAppState.scrollY;
+            const nextZoom =
+              typeof snapshot.zoom === 'number' && Number.isFinite(snapshot.zoom) && snapshot.zoom > 0
+                ? { value: snapshot.zoom as AppState['zoom']['value'] }
+                : currentAppState.zoom;
             currentApi.updateScene({
-              elements: snapshot.elements,
+              elements: restoredElements,
               appState: {
                 viewBackgroundColor: snapshot.viewBackgroundColor,
+                scrollX: nextScrollX,
+                scrollY: nextScrollY,
+                zoom: nextZoom,
               },
               captureUpdate: CaptureUpdateAction.NEVER,
             });
-            lastReportedVersionRef.current = getComparableSceneVersion(snapshot.elements);
+            lastReportedVersionRef.current = getComparableSceneVersion(restoredElements);
           },
           onRemoteElements: (remoteElements) => {
             if (collabSessionRef.current !== session) return;

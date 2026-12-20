@@ -32,6 +32,9 @@ export interface CollabInitSnapshot {
   viewBackgroundColor: string;
   elements: readonly OrderedExcalidrawElement[];
   fileIds: string[];
+  scrollX?: number;
+  scrollY?: number;
+  zoom?: number;
 }
 
 type CollabMessage =
@@ -52,6 +55,9 @@ type CollabMessage =
       viewBackgroundColor: string;
       elements: readonly OrderedExcalidrawElement[];
       fileIds: string[];
+      scrollX?: number;
+      scrollY?: number;
+      zoom?: number;
     }
   | {
       type: 'elements';
@@ -59,12 +65,9 @@ type CollabMessage =
       elements: readonly OrderedExcalidrawElement[];
     }
   | {
-      type: 'file_chunk';
+      type: 'file';
       senderId: string;
-      fileId: string;
-      chunkIndex: number;
-      totalChunks: number;
-      data: string;
+      file: BinaryFileData;
     }
   | {
       type: 'pointer';
@@ -76,8 +79,35 @@ type CollabMessage =
       senderId: string;
     };
 
+/**
+ * PeerJS JSON DataConnection enforces chunkedMTU = 16,300 bytes per frame.
+ * Chunk every encrypted envelope above 10,000 chars into small JSON frames
+ * so init snapshots, large strokes, and embedded images/PDFs never drop.
+ */
+interface WireChunkFrame {
+  __sfChunk: 1;
+  id: string;
+  i: number;
+  n: number;
+  d: string;
+}
+
 const PEER_ID_PREFIX = 'sketchfolio-v1-';
-const FILE_CHUNK_SIZE = 48 * 1024;
+const MAX_WIRE_CHUNK_CHARS = 10_000;
+const MAX_DIRECT_ENVELOPE_CHARS = 12_000;
+const BACKPRESSURE_BYTES = 512 * 1024;
+
+function isWireChunkFrame(value: unknown): value is WireChunkFrame {
+  if (!value || typeof value !== 'object') return false;
+  const c = value as Record<string, unknown>;
+  return (
+    c.__sfChunk === 1 &&
+    typeof c.id === 'string' &&
+    typeof c.i === 'number' &&
+    typeof c.n === 'number' &&
+    typeof c.d === 'string'
+  );
+}
 
 function isEncryptedEnvelope(value: unknown): value is EncryptedEnvelope {
   if (!value || typeof value !== 'object') return false;
@@ -93,6 +123,25 @@ const RTC_CONFIG: RTCConfiguration = {
   ],
 };
 
+function waitForBufferDrain(conn: DataConnection): Promise<void> {
+  const dc = (conn as unknown as { dataChannel?: RTCDataChannel }).dataChannel;
+  if (!dc || dc.bufferedAmount <= BACKPRESSURE_BYTES) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      dc.removeEventListener('bufferedamountlow', done);
+      resolve();
+    };
+    const timer = window.setTimeout(done, 40);
+    dc.addEventListener('bufferedamountlow', done, { once: true });
+  });
+}
+
 export interface PeerCollabCallbacks {
   onStatusChange: (status: CollabConnectionStatus, errorMessage?: string | null) => void;
   onParticipantsChange: (participants: CollabParticipant[]) => void;
@@ -106,6 +155,9 @@ export interface PeerCollabCallbacks {
     viewBackgroundColor: string;
     elements: readonly OrderedExcalidrawElement[];
     files: BinaryFiles;
+    scrollX?: number;
+    scrollY?: number;
+    zoom?: number;
   } | null;
 }
 
@@ -120,11 +172,12 @@ export class PeerCollabSession {
   private peer: Peer | null = null;
   private cryptoKey: CryptoKey | null = null;
   private connections = new Map<string, DataConnection>();
+  private connQueues = new Map<string, Promise<void>>();
   private participants = new Map<string, CollabParticipant>();
-  private fileBuffers = new Map<string, { total: number; chunks: string[] }>();
+  private chunkBuffers = new Map<string, { total: number; parts: string[] }>();
+  private chunkSeq = 0;
   private callbacks: PeerCollabCallbacks;
   private destroyed = false;
-  private sendQueue: Promise<void> = Promise.resolve();
 
   constructor(params: {
     role: CollabRole;
@@ -193,7 +246,6 @@ export class PeerCollabSession {
 
     peer.on('disconnected', () => {
       if (this.destroyed) return;
-      // Attempt signaling reconnection without dropping active WebRTC data channels
       try {
         peer.reconnect();
       } catch {
@@ -229,51 +281,10 @@ export class PeerCollabSession {
   private attachConnection(conn: DataConnection): void {
     const peerId = conn.peer;
 
-    conn.on('open', () => {
-      if (this.destroyed) {
-        conn.close();
-        return;
-      }
-      this.connections.set(peerId, conn);
-
-      void this.sendEncryptedToConn(conn, {
-        type: 'hello',
-        senderId: this.selfId,
-        username: this.username,
-        color: this.color,
-        role: this.role,
-      });
-
-      if (this.role === 'guest') {
-        this.callbacks.onStatusChange('connected', null);
-      } else if (this.role === 'host') {
-        const snapshot = this.callbacks.getHostSnapshot?.();
-        if (snapshot) {
-          const fileEntries = Object.values(snapshot.files ?? {});
-          void this.sendEncryptedToConn(conn, {
-            type: 'init',
-            noteName: snapshot.noteName,
-            viewBackgroundColor: snapshot.viewBackgroundColor,
-            elements: snapshot.elements,
-            fileIds: fileEntries.map((f) => f.id),
-          });
-          for (const file of fileEntries) {
-            void this.sendFileToConn(conn, file, this.selfId);
-          }
-        }
-      }
-    });
-
-    conn.on('data', (raw) => {
-      if (this.destroyed || !this.cryptoKey) return;
-      if (!isEncryptedEnvelope(raw)) return;
-      void this.handleIncomingEnvelope(conn, raw);
-    });
-
     const handleDisconnect = () => {
-      if (this.connections.get(peerId) === conn) {
-        this.connections.delete(peerId);
-      }
+      if (this.connections.get(peerId) !== conn) return;
+      this.connections.delete(peerId);
+      this.connQueues.delete(peerId);
       const hadParticipant = this.participants.delete(peerId);
       if (hadParticipant) {
         this.emitParticipants();
@@ -287,8 +298,93 @@ export class PeerCollabSession {
       }
     };
 
+    conn.on('open', () => {
+      if (this.destroyed) {
+        conn.close();
+        return;
+      }
+      this.connections.set(peerId, conn);
+
+      this.enqueueMessageToConn(conn, {
+        type: 'hello',
+        senderId: this.selfId,
+        username: this.username,
+        color: this.color,
+        role: this.role,
+      });
+
+      if (this.role === 'guest') {
+        this.callbacks.onStatusChange('connected', null);
+      }
+    });
+
+    conn.on('data', (raw) => {
+      if (this.destroyed || !this.cryptoKey) return;
+      if (isWireChunkFrame(raw)) {
+        this.handleIncomingChunkFrame(conn, raw);
+        return;
+      }
+      if (isEncryptedEnvelope(raw)) {
+        void this.handleIncomingEnvelope(conn, raw);
+      }
+    });
+
     conn.on('close', handleDisconnect);
-    conn.on('error', handleDisconnect);
+    // Do NOT tear down the connection on non-fatal PeerJS errors (e.g. message-too-big).
+    // PeerJS will emit 'close' if the channel actually closes.
+    conn.on('error', () => {
+      // Non-fatal transport warning ignored to keep session alive
+    });
+  }
+
+  private handleIncomingChunkFrame(conn: DataConnection, frame: WireChunkFrame): void {
+    const bufferKey = `${conn.peer}:${frame.id}`;
+    let entry = this.chunkBuffers.get(bufferKey);
+    if (!entry || entry.total !== frame.n) {
+      entry = { total: frame.n, parts: new Array<string>(frame.n) };
+      this.chunkBuffers.set(bufferKey, entry);
+    }
+    if (frame.i < 0 || frame.i >= frame.n) return;
+    entry.parts[frame.i] = frame.d;
+
+    for (let i = 0; i < entry.total; i++) {
+      if (entry.parts[i] === undefined) return;
+    }
+
+    this.chunkBuffers.delete(bufferKey);
+    try {
+      const parsed = JSON.parse(entry.parts.join('')) as unknown;
+      if (isEncryptedEnvelope(parsed)) {
+        void this.handleIncomingEnvelope(conn, parsed);
+      }
+    } catch {
+      // Ignore malformed chunk sequence
+    }
+  }
+
+  private sendInitToGuest(conn: DataConnection): void {
+    const snapshot = this.callbacks.getHostSnapshot?.();
+    if (!snapshot) return;
+    const fileEntries = Object.values(snapshot.files ?? {});
+
+    this.enqueueMessageToConn(conn, {
+      type: 'init',
+      noteName: snapshot.noteName,
+      viewBackgroundColor: snapshot.viewBackgroundColor,
+      elements: snapshot.elements,
+      fileIds: fileEntries.map((f) => f.id),
+      scrollX: snapshot.scrollX,
+      scrollY: snapshot.scrollY,
+      zoom: snapshot.zoom,
+    });
+
+    for (const file of fileEntries) {
+      this.enqueueMessageToConn(conn, {
+        type: 'file',
+        senderId: this.selfId,
+        file,
+      });
+    }
   }
 
   private async handleIncomingEnvelope(
@@ -319,6 +415,11 @@ export class PeerCollabSession {
         this.emitParticipants();
         if (this.role === 'host') {
           this.broadcastRoster();
+          // Send initial snapshot AFTER receiving guest's hello so we know
+          // the guest's DataChannel, crypto key, and data listener are ready.
+          if (msg.role === 'guest') {
+            this.sendInitToGuest(sourceConn);
+          }
         }
         break;
       }
@@ -351,6 +452,9 @@ export class PeerCollabSession {
             viewBackgroundColor: msg.viewBackgroundColor || '#ffffff',
             elements: Array.isArray(msg.elements) ? msg.elements : [],
             fileIds: Array.isArray(msg.fileIds) ? msg.fileIds : [],
+            scrollX: typeof msg.scrollX === 'number' ? msg.scrollX : undefined,
+            scrollY: typeof msg.scrollY === 'number' ? msg.scrollY : undefined,
+            zoom: typeof msg.zoom === 'number' ? msg.zoom : undefined,
           });
         }
         break;
@@ -366,9 +470,9 @@ export class PeerCollabSession {
         break;
       }
 
-      case 'file_chunk': {
-        if (msg.senderId !== this.selfId) {
-          this.handleIncomingFileChunk(msg);
+      case 'file': {
+        if (msg.senderId !== this.selfId && msg.file && typeof msg.file.id === 'string') {
+          this.callbacks.onRemoteFile(msg.file);
           if (this.role === 'host') {
             this.relayEnvelopeExcept(sourceConn.peer, envelope);
           }
@@ -398,82 +502,84 @@ export class PeerCollabSession {
     }
   }
 
-  private handleIncomingFileChunk(msg: Extract<CollabMessage, { type: 'file_chunk' }>): void {
-    const bufferKey = `${msg.senderId}:${msg.fileId}`;
-    let entry = this.fileBuffers.get(bufferKey);
-    if (!entry || entry.total !== msg.totalChunks) {
-      entry = { total: msg.totalChunks, chunks: new Array<string>(msg.totalChunks) };
-      this.fileBuffers.set(bufferKey, entry);
-    }
-    entry.chunks[msg.chunkIndex] = msg.data;
+  private async sendEnvelopeFrames(conn: DataConnection, envelope: EncryptedEnvelope): Promise<void> {
+    if (!conn.open || this.destroyed) return;
+    const serialized = JSON.stringify(envelope);
 
-    let complete = true;
-    for (let i = 0; i < entry.total; i++) {
-      if (entry.chunks[i] === undefined) {
-        complete = false;
-        break;
+    if (serialized.length <= MAX_DIRECT_ENVELOPE_CHARS) {
+      await waitForBufferDrain(conn);
+      if (conn.open && !this.destroyed) {
+        conn.send(envelope);
       }
+      return;
     }
 
-    if (complete) {
-      this.fileBuffers.delete(bufferKey);
-      try {
-        const fileData = JSON.parse(entry.chunks.join('')) as BinaryFileData;
-        if (fileData && typeof fileData.id === 'string' && typeof fileData.dataURL === 'string') {
-          this.callbacks.onRemoteFile(fileData);
-        }
-      } catch {
-        // Ignore malformed file payload
-      }
+    const chunkId = `${++this.chunkSeq}-${Math.random().toString(36).slice(2, 6)}`;
+    const total = Math.ceil(serialized.length / MAX_WIRE_CHUNK_CHARS);
+    for (let i = 0; i < total; i++) {
+      if (!conn.open || this.destroyed) return;
+      await waitForBufferDrain(conn);
+      if (!conn.open || this.destroyed) return;
+      const frame: WireChunkFrame = {
+        __sfChunk: 1,
+        id: chunkId,
+        i,
+        n: total,
+        d: serialized.slice(i * MAX_WIRE_CHUNK_CHARS, (i + 1) * MAX_WIRE_CHUNK_CHARS),
+      };
+      conn.send(frame);
     }
+  }
+
+  private enqueueEnvelopeToConn(conn: DataConnection, envelope: EncryptedEnvelope): void {
+    const peerId = conn.peer;
+    const prev = this.connQueues.get(peerId) ?? Promise.resolve();
+    const next = prev
+      .then(() => this.sendEnvelopeFrames(conn, envelope))
+      .catch(() => {
+        // Keep queue alive for subsequent messages
+      });
+    this.connQueues.set(peerId, next);
+  }
+
+  private enqueueMessageToConn(conn: DataConnection, message: CollabMessage): void {
+    if (!this.cryptoKey || !conn.open || this.destroyed) return;
+    const key = this.cryptoKey;
+    const peerId = conn.peer;
+    const prev = this.connQueues.get(peerId) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        if (!conn.open || this.destroyed) return;
+        const envelope = await encryptPayload(key, message);
+        await this.sendEnvelopeFrames(conn, envelope);
+      })
+      .catch(() => {
+        // Keep queue alive for subsequent messages
+      });
+    this.connQueues.set(peerId, next);
   }
 
   private relayEnvelopeExcept(excludedPeerId: string, envelope: EncryptedEnvelope): void {
     for (const [peerId, conn] of this.connections.entries()) {
       if (peerId === excludedPeerId || !conn.open) continue;
-      try {
-        conn.send(envelope);
-      } catch {
-        // Ignore send errors on closing channels
-      }
+      this.enqueueEnvelopeToConn(conn, envelope);
     }
-  }
-
-  private sendEncryptedToConn(conn: DataConnection, message: CollabMessage): Promise<void> {
-    if (!this.cryptoKey || !conn.open || this.destroyed) {
-      return Promise.resolve();
-    }
-    const key = this.cryptoKey;
-    return encryptPayload(key, message)
-      .then((envelope) => {
-        if (conn.open && !this.destroyed) {
-          conn.send(envelope);
-        }
-      })
-      .catch(() => {
-        // Ignore transient send errors
-      });
   }
 
   private broadcastMessage(message: CollabMessage): void {
     if (!this.cryptoKey || this.destroyed || this.connections.size === 0) return;
     const key = this.cryptoKey;
-    this.sendQueue = this.sendQueue
-      .then(async () => {
-        if (this.destroyed || this.connections.size === 0) return;
-        const envelope = await encryptPayload(key, message);
+    void encryptPayload(key, message)
+      .then((envelope) => {
+        if (this.destroyed) return;
         for (const conn of this.connections.values()) {
           if (conn.open) {
-            try {
-              conn.send(envelope);
-            } catch {
-              // Ignore closing channels
-            }
+            this.enqueueEnvelopeToConn(conn, envelope);
           }
         }
       })
       .catch(() => {
-        // Keep queue alive
+        // Ignore encryption failure
       });
   }
 
@@ -491,27 +597,6 @@ export class PeerCollabSession {
     this.callbacks.onParticipantsChange(Array.from(this.participants.values()));
   }
 
-  private async sendFileToConn(
-    conn: DataConnection,
-    file: BinaryFileData,
-    senderId: string
-  ): Promise<void> {
-    const serialized = JSON.stringify(file);
-    const totalChunks = Math.max(1, Math.ceil(serialized.length / FILE_CHUNK_SIZE));
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-      if (this.destroyed || !conn.open) return;
-      const data = serialized.slice(chunkIndex * FILE_CHUNK_SIZE, (chunkIndex + 1) * FILE_CHUNK_SIZE);
-      await this.sendEncryptedToConn(conn, {
-        type: 'file_chunk',
-        senderId,
-        fileId: file.id,
-        chunkIndex,
-        totalChunks,
-        data,
-      });
-    }
-  }
-
   broadcastElements(elements: readonly OrderedExcalidrawElement[]): void {
     if (elements.length === 0) return;
     this.broadcastMessage({
@@ -523,19 +608,11 @@ export class PeerCollabSession {
 
   broadcastFile(file: BinaryFileData): void {
     if (this.connections.size === 0) return;
-    const serialized = JSON.stringify(file);
-    const totalChunks = Math.max(1, Math.ceil(serialized.length / FILE_CHUNK_SIZE));
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-      const data = serialized.slice(chunkIndex * FILE_CHUNK_SIZE, (chunkIndex + 1) * FILE_CHUNK_SIZE);
-      this.broadcastMessage({
-        type: 'file_chunk',
-        senderId: this.selfId,
-        fileId: file.id,
-        chunkIndex,
-        totalChunks,
-        data,
-      });
-    }
+    this.broadcastMessage({
+      type: 'file',
+      senderId: this.selfId,
+      file,
+    });
   }
 
   broadcastPointer(pointer: CollabPointerPayload): void {
@@ -558,8 +635,9 @@ export class PeerCollabSession {
       }
     }
     this.connections.clear();
+    this.connQueues.clear();
     this.participants.clear();
-    this.fileBuffers.clear();
+    this.chunkBuffers.clear();
 
     if (this.peer) {
       try {
