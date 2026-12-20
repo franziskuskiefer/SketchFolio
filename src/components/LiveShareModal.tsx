@@ -1,0 +1,311 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Link2,
+  Loader2,
+  LogOut,
+  Radio,
+  RefreshCw,
+  ShieldCheck,
+  Users,
+  X,
+} from 'lucide-react';
+import type {
+  CollabConnectionStatus,
+  CollabParticipant,
+  CollabRole,
+} from '../services/peerCollab';
+
+interface LiveShareModalProps {
+  noteName: string;
+  isActive: boolean;
+  role: CollabRole | null;
+  status: CollabConnectionStatus;
+  errorMessage: string | null;
+  shareUrl: string | null;
+  participants: CollabParticipant[];
+  displayName: string;
+  onChangeDisplayName: (name: string) => void;
+  onStartSharing: () => void;
+  onStopSession: () => void;
+  onRetry?: () => void;
+  onClose: () => void;
+}
+
+export const LiveShareModal: React.FC<LiveShareModalProps> = ({
+  noteName,
+  isActive,
+  role,
+  status,
+  errorMessage,
+  shareUrl,
+  participants,
+  displayName,
+  onChangeDisplayName,
+  onStartSharing,
+  onStopSession,
+  onRetry,
+  onClose,
+}) => {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const handleCopy = async () => {
+    if (!shareUrl) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = shareUrl;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      try {
+        document.execCommand('copy');
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 2000);
+      } catch {
+        // Ignore copy failure
+      }
+      textarea.remove();
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="live-share-title"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <Radio
+              className={`h-4 w-4 ${
+                isActive && status === 'connected'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-indigo-600 dark:text-indigo-400'
+              }`}
+            />
+            <h2
+              id="live-share-title"
+              className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
+            >
+              Live Collaboration
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Live Collaboration dialog"
+            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-4 p-5">
+          {!isActive ? (
+            <>
+              <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                Share <span className="font-semibold text-slate-900 dark:text-slate-100">&ldquo;{noteName}&rdquo;</span> over an encrypted peer-to-peer WebRTC link. Anyone with the link can draw with you in real time without signing into Google Drive.
+              </p>
+
+              <div>
+                <label
+                  htmlFor="collab-display-name"
+                  className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-200"
+                >
+                  Your display name
+                </label>
+                <input
+                  id="collab-display-name"
+                  type="text"
+                  maxLength={32}
+                  value={displayName}
+                  onChange={(e) => onChangeDisplayName(e.target.value)}
+                  placeholder="Enter your name..."
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:bg-slate-900"
+                />
+              </div>
+
+              <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/70 px-3 py-2 text-[11px] leading-snug text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-300">
+                <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  End-to-end encrypted with AES-256-GCM. The encryption key stays in your link&apos;s <span className="font-mono">#</span> fragment and is never sent to the PeerJS signaling server.
+                </span>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={onStartSharing}
+                  className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-indigo-700"
+                >
+                  <Radio className="h-3.5 w-3.5" />
+                  <span>Start Live Session</span>
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="flex items-center gap-2 text-xs font-medium">
+                  {status === 'connecting' ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
+                      <span className="text-slate-700 dark:text-slate-200">
+                        {role === 'host' ? 'Opening room...' : 'Connecting to host...'}
+                      </span>
+                    </>
+                  ) : status === 'connected' ? (
+                    <>
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      <span className="text-emerald-700 dark:text-emerald-400">
+                        {role === 'host' ? 'Live — hosting session' : 'Connected to live session'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="h-2 w-2 rounded-full bg-rose-500" />
+                      <span className="text-rose-700 dark:text-rose-400">
+                        {errorMessage || 'Connection interrupted'}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                {status === 'error' && onRetry && (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Retry</span>
+                  </button>
+                )}
+              </div>
+
+              {shareUrl && (
+                <div>
+                  <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200">
+                    <Link2 className="h-3.5 w-3.5 text-slate-400" />
+                    <span>Invite link</span>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={shareUrl}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 font-mono text-[11px] text-slate-700 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy()}
+                      className="flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-indigo-700"
+                    >
+                      {copied ? (
+                        <>
+                          <Check className="h-3.5 w-3.5" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Keep this tab open while hosting. Changes sync peer-to-peer and save to the host&apos;s Google Drive as usual.
+                  </p>
+                </div>
+              )}
+
+              <div>
+                <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200">
+                  <Users className="h-3.5 w-3.5 text-slate-400" />
+                  <span>Participants ({participants.length})</span>
+                </div>
+                <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-lg border border-slate-100 bg-slate-50/70 p-2 dark:border-slate-800 dark:bg-slate-950/50">
+                  {participants.map((p) => (
+                    <div
+                      key={p.id}
+                      className="flex items-center justify-between gap-2 rounded-md bg-white px-2.5 py-1.5 text-xs shadow-2xs dark:bg-slate-900"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: p.color.stroke }}
+                        />
+                        <span className="truncate font-medium text-slate-800 dark:text-slate-100">
+                          {p.username}
+                          {p.isSelf ? ' (you)' : ''}
+                        </span>
+                      </div>
+                      <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                        {p.role}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between border-t border-slate-100 pt-3 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onStopSession();
+                    onClose();
+                  }}
+                  className="flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-1.5 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 dark:border-rose-900/60 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>{role === 'host' ? 'Stop Sharing' : 'Leave Session'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-lg border border-slate-200 px-3.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Done
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

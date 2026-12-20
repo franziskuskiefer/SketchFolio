@@ -7,15 +7,23 @@ import {
   exportToBlob,
   exportToSvg,
   newElementWith,
+  reconcileElements,
   restore,
   serializeAsJSON,
 } from '@excalidraw/excalidraw';
 import type {
   AppState,
+  BinaryFileData,
   BinaryFiles,
+  Collaborator,
   ExcalidrawImperativeAPI,
+  SocketId,
 } from '@excalidraw/excalidraw/types';
-import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
+import type {
+  ExcalidrawElement,
+  OrderedExcalidrawElement,
+} from '@excalidraw/excalidraw/element/types';
+import type { RemoteExcalidrawElement } from '@excalidraw/excalidraw/data/reconcile';
 import {
   Check,
   Download,
@@ -26,6 +34,7 @@ import {
   Palette,
   PanelLeftClose,
   PenTool,
+  Radio,
   RefreshCw,
   RotateCcw,
   Save,
@@ -45,6 +54,22 @@ import {
   toggleTemplateElementsLock,
 } from '../utils/noteTemplates';
 import { buildImportedMediaPages } from '../utils/mediaImport';
+import {
+  type CollabInviteParams,
+  buildCollabShareUrl,
+  generateRoomId,
+  generateRoomKeyString,
+  getSavedCollabDisplayName,
+  pickCollaboratorColor,
+  saveCollabDisplayName,
+} from '../utils/collabCrypto';
+import {
+  type CollabConnectionStatus,
+  type CollabParticipant,
+  type CollabRole,
+  PeerCollabSession,
+} from '../services/peerCollab';
+import { LiveShareModal } from './LiveShareModal';
 
 export type NoteSaveStatus = 'idle' | 'pending' | 'saving' | 'saved' | 'error';
 
@@ -110,6 +135,11 @@ interface ExcalidrawWorkspaceProps {
   autosaveEnabled: boolean;
   saveStatus: NoteSaveStatus;
   saveErrorMessage: string | null;
+  userEmail?: string | null;
+  guestInvite?: CollabInviteParams | null;
+  isGuestCollab?: boolean;
+  onGuestNoteNameChange?: (name: string) => void;
+  onLeaveGuestCollab?: () => void;
   onToggleAutosave: () => void;
   onDraftChange: (draft: PendingNoteDraft) => void;
   onSaveNow: (serializedJson: string, elementsCount: number, sceneVersion?: number) => void;
@@ -125,6 +155,11 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   autosaveEnabled,
   saveStatus,
   saveErrorMessage,
+  userEmail = null,
+  guestInvite = null,
+  isGuestCollab = false,
+  onGuestNoteNameChange,
+  onLeaveGuestCollab,
   onToggleAutosave,
   onDraftChange,
   onSaveNow,
@@ -134,6 +169,38 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [penMenuOpen, setPenMenuOpen] = useState(false);
   const toolbarMenusRef = useRef<HTMLDivElement | null>(null);
+
+  const [collabModalOpen, setCollabModalOpen] = useState(false);
+  const [collabDisplayName, setCollabDisplayName] = useState<string>(() =>
+    getSavedCollabDisplayName(userEmail)
+  );
+  const [collabActive, setCollabActive] = useState(false);
+  const [collabRole, setCollabRole] = useState<CollabRole | null>(null);
+  const [collabStatus, setCollabStatus] = useState<CollabConnectionStatus>('idle');
+  const [collabError, setCollabError] = useState<string | null>(null);
+  const [collabShareUrl, setCollabShareUrl] = useState<string | null>(null);
+  const [collabParticipants, setCollabParticipants] = useState<CollabParticipant[]>([]);
+
+  const collabSessionRef = useRef<PeerCollabSession | null>(null);
+  const collabSentVersionsRef = useRef<Map<string, string>>(new Map());
+  const collabSentFileIdsRef = useRef<Set<string>>(new Set());
+  const collaboratorsRef = useRef<Map<SocketId, Collaborator>>(new Map());
+  const collabParticipantsRef = useRef<CollabParticipant[]>([]);
+  const lastPointerBroadcastAtRef = useRef<number>(0);
+  const collabBroadcastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isGuestCollabRef = useRef(isGuestCollab);
+  isGuestCollabRef.current = isGuestCollab;
+  const noteNameRef = useRef(note.displayName);
+  noteNameRef.current = note.displayName;
+  const onGuestNoteNameChangeRef = useRef(onGuestNoteNameChange);
+  onGuestNoteNameChangeRef.current = onGuestNoteNameChange;
+  const onLeaveGuestCollabRef = useRef(onLeaveGuestCollab);
+  onLeaveGuestCollabRef.current = onLeaveGuestCollab;
+  const pendingGuestInitRef = useRef<{
+    elements: readonly OrderedExcalidrawElement[];
+    viewBackgroundColor: string;
+    noteName: string;
+  } | null>(null);
 
   const [penWidth, setPenWidth] = useState<number>(() => {
     if (typeof window !== 'undefined') {
@@ -964,11 +1031,321 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     }
   }, [note.id, rawJson, draft]);
 
-  const isDirty = Boolean(draft && draft.sceneVersion !== driveSceneVersion);
+  const syncCollabSentState = useCallback((elements: readonly ExcalidrawElement[]) => {
+    const map = collabSentVersionsRef.current;
+    for (const el of elements) {
+      map.set(el.id, `${el.version}:${el.versionNonce}`);
+    }
+  }, []);
+
+  const broadcastLocalChanges = useCallback(
+    (elements: readonly ExcalidrawElement[], files: BinaryFiles) => {
+      const session = collabSessionRef.current;
+      if (!session) return;
+
+      const sentMap = collabSentVersionsRef.current;
+      const changed: OrderedExcalidrawElement[] = [];
+      for (const el of elements) {
+        const key = `${el.version}:${el.versionNonce}`;
+        if (sentMap.get(el.id) !== key) {
+          sentMap.set(el.id, key);
+          changed.push(el as OrderedExcalidrawElement);
+        }
+      }
+      if (changed.length > 0) {
+        session.broadcastElements(changed);
+      }
+
+      const sentFiles = collabSentFileIdsRef.current;
+      for (const file of Object.values(files ?? {})) {
+        if (!sentFiles.has(file.id)) {
+          sentFiles.add(file.id);
+          session.broadcastFile(file);
+        }
+      }
+    },
+    []
+  );
+
+  const stopCollabSession = useCallback(
+    (notifyGuestLeave = false) => {
+      if (collabBroadcastTimerRef.current) {
+        clearTimeout(collabBroadcastTimerRef.current);
+        collabBroadcastTimerRef.current = null;
+      }
+      const existing = collabSessionRef.current;
+      collabSessionRef.current = null;
+      if (existing) {
+        existing.destroy();
+      }
+      collaboratorsRef.current.clear();
+      collabParticipantsRef.current = [];
+      collabSentVersionsRef.current.clear();
+      collabSentFileIdsRef.current.clear();
+      pendingGuestInitRef.current = null;
+
+      const api = excalidrawAPIRef.current;
+      if (api) {
+        try {
+          api.updateScene({
+            collaborators: new Map(),
+            captureUpdate: CaptureUpdateAction.NEVER,
+          });
+        } catch {
+          // Ignore if unmounted
+        }
+      }
+
+      setCollabActive(false);
+      setCollabRole(null);
+      setCollabStatus('idle');
+      setCollabError(null);
+      setCollabShareUrl(null);
+      setCollabParticipants([]);
+
+      if (notifyGuestLeave && isGuestCollabRef.current) {
+        onLeaveGuestCollabRef.current?.();
+      }
+    },
+    []
+  );
+
+  const startCollabSession = useCallback(
+    (params: { role: CollabRole; roomId: string; keyString: string }) => {
+      stopCollabSession(false);
+
+      const cleanName = collabDisplayName.trim() || getSavedCollabDisplayName(userEmail);
+      saveCollabDisplayName(cleanName);
+      setCollabDisplayName(cleanName);
+
+      const color = pickCollaboratorColor(cleanName);
+      const shareUrl = buildCollabShareUrl(params.roomId, params.keyString);
+
+      setCollabActive(true);
+      setCollabRole(params.role);
+      setCollabStatus('connecting');
+      setCollabError(null);
+      setCollabShareUrl(shareUrl);
+
+      const api = excalidrawAPIRef.current;
+      if (api && params.role === 'host') {
+        syncCollabSentState(api.getSceneElementsIncludingDeleted());
+        for (const fileId of Object.keys(api.getFiles() ?? {})) {
+          collabSentFileIdsRef.current.add(fileId);
+        }
+      }
+
+      const session = new PeerCollabSession({
+        role: params.role,
+        roomId: params.roomId,
+        keyString: params.keyString,
+        username: cleanName,
+        color,
+        callbacks: {
+          onStatusChange: (status, errMsg) => {
+            if (collabSessionRef.current !== session) return;
+            setCollabStatus(status);
+            setCollabError(errMsg ?? null);
+          },
+          onParticipantsChange: (participants) => {
+            if (collabSessionRef.current !== session) return;
+            collabParticipantsRef.current = participants;
+            setCollabParticipants(participants);
+          },
+          getHostSnapshot: () => {
+            const currentApi = excalidrawAPIRef.current;
+            if (!currentApi) return null;
+            return {
+              noteName: noteNameRef.current,
+              viewBackgroundColor: currentApi.getAppState().viewBackgroundColor || '#ffffff',
+              elements: currentApi.getSceneElementsIncludingDeleted() as readonly OrderedExcalidrawElement[],
+              files: currentApi.getFiles(),
+            };
+          },
+          onInitReceived: (snapshot) => {
+            if (collabSessionRef.current !== session) return;
+            onGuestNoteNameChangeRef.current?.(snapshot.noteName);
+            syncCollabSentState(snapshot.elements);
+            const currentApi = excalidrawAPIRef.current;
+            if (!currentApi) {
+              pendingGuestInitRef.current = {
+                elements: snapshot.elements,
+                viewBackgroundColor: snapshot.viewBackgroundColor,
+                noteName: snapshot.noteName,
+              };
+              return;
+            }
+            currentApi.updateScene({
+              elements: snapshot.elements,
+              appState: {
+                viewBackgroundColor: snapshot.viewBackgroundColor,
+              },
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+            lastReportedVersionRef.current = getComparableSceneVersion(snapshot.elements);
+          },
+          onRemoteElements: (remoteElements) => {
+            if (collabSessionRef.current !== session) return;
+            const currentApi = excalidrawAPIRef.current;
+            if (!currentApi) return;
+
+            syncCollabSentState(remoteElements);
+            const localElements =
+              currentApi.getSceneElementsIncludingDeleted() as readonly OrderedExcalidrawElement[];
+            const appState = currentApi.getAppState();
+            const reconciled = reconcileElements(
+              localElements,
+              remoteElements as unknown as readonly RemoteExcalidrawElement[],
+              appState
+            );
+            syncCollabSentState(reconciled);
+
+            const nextVersion = getComparableSceneVersion(reconciled);
+            lastReportedVersionRef.current = nextVersion;
+
+            currentApi.updateScene({
+              elements: reconciled,
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+
+            if (!isGuestCollabRef.current) {
+              const targetNoteId = noteIdRef.current;
+              const files = currentApi.getFiles();
+              const activeCount = reconciled.filter((el) => !el.isDeleted).length;
+              const serializedJson = serializeAsJSON(reconciled, appState, files, 'local');
+              lastKnownSceneJsonRef.current = serializedJson;
+              queueMicrotask(() => {
+                onDraftChangeRef.current({
+                  noteId: targetNoteId,
+                  serializedJson,
+                  elementsCount: activeCount,
+                  sceneVersion: nextVersion,
+                });
+              });
+            }
+          },
+          onRemoteFile: (file: BinaryFileData) => {
+            if (collabSessionRef.current !== session) return;
+            collabSentFileIdsRef.current.add(file.id);
+            const currentApi = excalidrawAPIRef.current;
+            if (currentApi) {
+              currentApi.addFiles([file]);
+            }
+          },
+          onRemotePointer: (senderId, pointer) => {
+            if (collabSessionRef.current !== session) return;
+            const currentApi = excalidrawAPIRef.current;
+            if (!currentApi) return;
+
+            const participant = collabParticipantsRef.current.find((p) => p.id === senderId);
+            const existing = collaboratorsRef.current.get(senderId as SocketId);
+            collaboratorsRef.current.set(senderId as SocketId, {
+              ...existing,
+              socketId: senderId as SocketId,
+              id: senderId,
+              username: participant?.username ?? existing?.username ?? 'Guest',
+              color: participant?.color ?? existing?.color ?? { background: '#EEF2FF', stroke: '#4F46E5' },
+              pointer: {
+                x: pointer.x,
+                y: pointer.y,
+                tool: pointer.tool,
+              },
+              button: pointer.button,
+              selectedElementIds: pointer.selectedElementIds,
+            });
+            currentApi.updateScene({
+              collaborators: new Map(collaboratorsRef.current),
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+          },
+          onPeerLeft: (peerId) => {
+            if (collabSessionRef.current !== session) return;
+            if (collaboratorsRef.current.delete(peerId as SocketId)) {
+              const currentApi = excalidrawAPIRef.current;
+              if (currentApi) {
+                currentApi.updateScene({
+                  collaborators: new Map(collaboratorsRef.current),
+                  captureUpdate: CaptureUpdateAction.NEVER,
+                });
+              }
+            }
+          },
+        },
+      });
+
+      collabSessionRef.current = session;
+      void session.start();
+    },
+    [collabDisplayName, stopCollabSession, syncCollabSentState, userEmail]
+  );
+
+  const handleStartHosting = useCallback(() => {
+    const roomId = generateRoomId();
+    const keyString = generateRoomKeyString();
+    startCollabSession({ role: 'host', roomId, keyString });
+  }, [startCollabSession]);
+
+  const handlePointerUpdate = useCallback(
+    (payload: {
+      pointer: { x: number; y: number; tool: 'pointer' | 'laser' };
+      button: 'down' | 'up';
+    }) => {
+      const session = collabSessionRef.current;
+      if (!session) return;
+      const now = Date.now();
+      if (now - lastPointerBroadcastAtRef.current < 45 && payload.button === 'up') {
+        return;
+      }
+      lastPointerBroadcastAtRef.current = now;
+      const api = excalidrawAPIRef.current;
+      const selectedElementIds = api?.getAppState().selectedElementIds ?? {};
+      session.broadcastPointer({
+        x: payload.pointer.x,
+        y: payload.pointer.y,
+        tool: payload.pointer.tool,
+        button: payload.button,
+        selectedElementIds,
+      });
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!guestInvite) return;
+    startCollabSession({
+      role: 'guest',
+      roomId: guestInvite.roomId,
+      keyString: guestInvite.keyString,
+    });
+    return () => {
+      stopCollabSession(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [guestInvite?.roomId, guestInvite?.keyString]);
+
+  useEffect(() => {
+    return () => {
+      stopCollabSession(false);
+    };
+  }, [note.id, stopCollabSession]);
+
+  const isDirty = !isGuestCollab && Boolean(draft && draft.sceneVersion !== driveSceneVersion);
 
   const handleExcalidrawAPI = useCallback(
     (api: ExcalidrawImperativeAPI) => {
       excalidrawAPIRef.current = api;
+      if (pendingGuestInitRef.current) {
+        const snapshot = pendingGuestInitRef.current;
+        pendingGuestInitRef.current = null;
+        api.updateScene({
+          elements: snapshot.elements,
+          appState: {
+            viewBackgroundColor: snapshot.viewBackgroundColor,
+          },
+          captureUpdate: CaptureUpdateAction.NEVER,
+        });
+        lastReportedVersionRef.current = getComparableSceneVersion(snapshot.elements);
+      }
       window.requestAnimationFrame(() => syncDesktopStylePanelPresence());
     },
     [syncDesktopStylePanelPresence]
@@ -1287,6 +1664,34 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
       const targetNoteId = noteIdRef.current;
 
+      // Live collaboration delta broadcast (throttled while drawing)
+      if (collabSessionRef.current) {
+        if (appState.cursorButton === 'down') {
+          if (!collabBroadcastTimerRef.current) {
+            collabBroadcastTimerRef.current = setTimeout(() => {
+              collabBroadcastTimerRef.current = null;
+              const liveApi = excalidrawAPIRef.current;
+              if (!liveApi) return;
+              broadcastLocalChanges(
+                liveApi.getSceneElementsIncludingDeleted(),
+                liveApi.getFiles()
+              );
+            }, 60);
+          }
+        } else {
+          if (collabBroadcastTimerRef.current) {
+            clearTimeout(collabBroadcastTimerRef.current);
+            collabBroadcastTimerRef.current = null;
+          }
+          broadcastLocalChanges(elements, files);
+        }
+      }
+
+      if (isGuestCollabRef.current) {
+        lastReportedVersionRef.current = version;
+        return;
+      }
+
       // Defer JSON serialization and React parent updates while a pen/pointer stroke is actively moving
       if (appState.cursorButton === 'down') {
         if (draftSyncTimerRef.current) {
@@ -1312,7 +1717,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
       flushDraftSnapshot(targetNoteId, elements, appState, files, version);
     },
-    [flushDraftSnapshot, syncDesktopStylePanelPresence]
+    [broadcastLocalChanges, flushDraftSnapshot, syncDesktopStylePanelPresence]
   );
 
   const uiOptions = useMemo(
@@ -1330,6 +1735,13 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     () => (
       <>
         <MainMenu>
+          <MainMenu.DefaultItems.LiveCollaborationTrigger
+            isCollaborating={collabActive}
+            onSelect={() => setCollabModalOpen(true)}
+          />
+          <MainMenu.DefaultItems.CommandPalette />
+          <MainMenu.DefaultItems.SearchMenu />
+          <MainMenu.Separator />
           <MainMenu.DefaultItems.ClearCanvas />
           <MainMenu.DefaultItems.ChangeCanvasBackground />
           <MainMenu.DefaultItems.Export />
@@ -1342,7 +1754,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         </WelcomeScreen>
       </>
     ),
-    []
+    [collabActive]
   );
 
   const triggerSave = useCallback(() => {
@@ -1373,6 +1785,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        if (isGuestCollabRef.current) return;
         e.preventDefault();
         triggerSave();
       }
@@ -1471,7 +1884,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
             </button>
           )}
 
-          {(!autosaveEnabled || saveStatus === 'error') && (
+          {!isGuestCollab && (!autosaveEnabled || saveStatus === 'error') && (
             <button
               type="button"
               onClick={triggerSave}
@@ -1489,6 +1902,39 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
               </span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setPenMenuOpen(false);
+              setMoreMenuOpen(false);
+              setCollabModalOpen(true);
+            }}
+            title={
+              collabActive
+                ? `Live collaboration active (${collabParticipants.length} in room)`
+                : 'Start encrypted peer-to-peer live collaboration'
+            }
+            aria-label="Live collaboration"
+            className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              collabActive && collabStatus === 'connected'
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                : collabActive && collabStatus === 'error'
+                  ? 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300'
+                  : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Radio
+              className={`h-3.5 w-3.5 shrink-0 ${
+                collabActive && collabStatus === 'connecting' ? 'animate-pulse' : ''
+              }`}
+            />
+            {collabActive ? (
+              <span className="font-mono tabular-nums">{collabParticipants.length}</span>
+            ) : (
+              <span className="hidden md:inline">Share</span>
+            )}
+          </button>
 
           <div className="relative shrink-0">
             <button
@@ -1966,6 +2412,8 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           initialData={initialData}
           theme={theme}
           name={note.displayName}
+          isCollaborating={collabActive}
+          onPointerUpdate={handlePointerUpdate}
           onChange={handleCanvasChange}
           onLibraryChange={saveLibraryItems}
           UIOptions={uiOptions}
@@ -1973,6 +2421,35 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           {excalidrawChildren}
         </Excalidraw>
       </div>
+
+      {collabModalOpen && (
+        <LiveShareModal
+          noteName={note.displayName}
+          isActive={collabActive}
+          role={collabRole}
+          status={collabStatus}
+          errorMessage={collabError}
+          shareUrl={collabShareUrl}
+          participants={collabParticipants}
+          displayName={collabDisplayName}
+          onChangeDisplayName={setCollabDisplayName}
+          onStartSharing={handleStartHosting}
+          onStopSession={() => stopCollabSession(true)}
+          onRetry={
+            collabRole === 'guest' && guestInvite
+              ? () =>
+                  startCollabSession({
+                    role: 'guest',
+                    roomId: guestInvite.roomId,
+                    keyString: guestInvite.keyString,
+                  })
+              : collabRole === 'host'
+                ? handleStartHosting
+                : undefined
+          }
+          onClose={() => setCollabModalOpen(false)}
+        />
+      )}
     </div>
   );
 };

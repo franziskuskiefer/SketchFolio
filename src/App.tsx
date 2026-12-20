@@ -74,6 +74,11 @@ import {
   BackgroundOpsToast,
   type BackgroundOperation,
 } from './components/BackgroundOpsToast';
+import {
+  type CollabInviteParams,
+  clearCollabHashFromUrl,
+  parseCollabInviteFromHash,
+} from './utils/collabCrypto';
 import { checkForPWAUpdate } from './hooks/usePWAUpdate';
 
 type ModalState =
@@ -117,6 +122,10 @@ export default function App() {
   const [user, setUser] = useState<GoogleUser | null>(() => getSavedUserHint());
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
   const [hasEnteredWorkspace, setHasEnteredWorkspace] = useState<boolean>(false);
+  const [guestInvite, setGuestInvite] = useState<CollabInviteParams | null>(() =>
+    typeof window !== 'undefined' ? parseCollabInviteFromHash() : null
+  );
+  const [guestNoteName, setGuestNoteName] = useState<string>('Shared Note');
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -1870,6 +1879,100 @@ export default function App() {
     };
   }, [hasEnteredWorkspace, needsAuth, rootFolderId, loadWorkspace]);
 
+  useEffect(() => {
+    const handleHashChange = () => {
+      const invite = parseCollabInviteFromHash();
+      if (invite) {
+        setGuestInvite(invite);
+        setGuestNoteName('Shared Note');
+      }
+    };
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
+
+  const handleLeaveGuestCollab = useCallback(() => {
+    clearCollabHashFromUrl();
+    setGuestInvite(null);
+    setGuestNoteName('Shared Note');
+  }, []);
+
+  if (guestInvite) {
+    const guestNote: WorkspaceItem = {
+      id: `collab-${guestInvite.roomId}`,
+      name: `${guestNoteName}.excalidraw`,
+      displayName: guestNoteName,
+      kind: 'note',
+      parentId: '',
+      mimeType: 'application/json',
+      modifiedTime: new Date().toISOString(),
+      createdTime: new Date().toISOString(),
+      childrenIds: [],
+    };
+
+    return (
+      <div className="fixed inset-0 flex flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <header className="relative z-30 flex h-14 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 sm:gap-3 sm:px-4 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="font-display text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 sm:text-base dark:text-slate-100">
+              SketchFolio
+            </span>
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <span className="truncate text-xs font-medium text-slate-700 sm:text-sm dark:text-slate-200">
+              {guestNoteName}
+            </span>
+            <span className="hidden shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 sm:inline dark:bg-emerald-950/60 dark:text-emerald-300">
+              Live Guest
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+              aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+              className="shrink-0 rounded-lg border border-slate-200 p-1.5 text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              {theme === 'light' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={handleLeaveGuestCollab}
+              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Leave</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="relative z-0 min-h-0 flex-1 overflow-hidden">
+          <ExcalidrawWorkspace
+            note={guestNote}
+            rawJson='{"type":"excalidraw","version":2,"elements":[],"appState":{"viewBackgroundColor":"#ffffff"},"files":{}}'
+            draft={undefined}
+            discardVersion={0}
+            theme={theme}
+            autosaveEnabled={false}
+            saveStatus="idle"
+            saveErrorMessage={null}
+            userEmail={user?.email ?? null}
+            guestInvite={guestInvite}
+            isGuestCollab
+            onGuestNoteNameChange={setGuestNoteName}
+            onLeaveGuestCollab={handleLeaveGuestCollab}
+            onToggleAutosave={() => {}}
+            onDraftChange={() => {}}
+            onSaveNow={() => {}}
+            onRequestDiscard={() => {}}
+          />
+        </main>
+
+        <OfflineIndicator />
+      </div>
+    );
+  }
+
   if (!hasEnteredWorkspace && needsAuth) {
     return (
       <AuthGate
@@ -2156,6 +2259,7 @@ export default function App() {
                 autosaveEnabled={autosaveEnabled}
                 saveStatus={saveStatusByNote[activeNote.id] ?? 'idle'}
                 saveErrorMessage={saveErrorByNote[activeNote.id] ?? null}
+                userEmail={user?.email ?? null}
                 onToggleAutosave={() => {
                   setAutosaveEnabled((prev) => {
                     const next = !prev;
