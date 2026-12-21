@@ -57,6 +57,11 @@ import {
 } from '../utils/noteTemplates';
 import { buildImportedMediaPages } from '../utils/mediaImport';
 import {
+  computeSceneFingerprint,
+  mergeLiveTextEditorValue,
+  shouldApplyRemoteScene,
+} from '../utils/noteSyncController';
+import {
   type CollabInviteParams,
   LIVE_SHARING_ENABLED,
   buildCollabShareUrl,
@@ -323,6 +328,11 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   noteIdRef.current = note.id;
 
   const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingDraftFlushCountRef = useRef(0);
+  const lastReportedFingerprintRef = useRef<string>('');
+  const lastEmittedFingerprintRef = useRef<string>('');
+  const latestDiscardVersionRef = useRef(discardVersion);
+  latestDiscardVersionRef.current = discardVersion;
 
   const isSaving = saveStatus === 'saving';
 
@@ -897,14 +907,111 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
     };
   }, [note.id, discardVersion]);
 
+  const buildLiveSceneSnapshot = useCallback((api: ExcalidrawImperativeAPI) => {
+    const rawElements = api.getSceneElementsIncludingDeleted();
+    const appState = api.getAppState();
+    const files = api.getFiles();
+    const canvasFingerprint = computeSceneFingerprint(rawElements);
+
+    const openEditor =
+      canvasWrapperRef.current?.querySelector<HTMLTextAreaElement>('textarea.excalidraw-wysiwyg') ??
+      null;
+    const editingId = appState.editingTextElement?.id ?? null;
+    const merged =
+      openEditor && editingId
+        ? mergeLiveTextEditorValue(rawElements, editingId, openEditor.value)
+        : { elements: rawElements, changed: false };
+
+    const effectiveElements = merged.elements;
+    const emittedFingerprint = merged.changed
+      ? computeSceneFingerprint(effectiveElements)
+      : canvasFingerprint;
+    const activeElements = effectiveElements.filter((el) => !el.isDeleted);
+    const serializedJson = serializeAsJSON(effectiveElements, appState, files, 'local');
+    const version = getComparableSceneVersion(effectiveElements);
+
+    return {
+      canvasFingerprint,
+      emittedFingerprint,
+      serializedJson,
+      elementsCount: activeElements.length,
+      sceneVersion: version,
+      canvasVersion: getComparableSceneVersion(rawElements),
+      textWasMerged: merged.changed,
+    };
+  }, []);
+
+  const flushLiveCanvasNow = useCallback(
+    (targetNoteId: string, forceIfPendingTimer: boolean) => {
+      if (isGuestCollabRef.current) return;
+      const api = excalidrawAPIRef.current;
+      if (!api) return;
+      try {
+        const snapshot = buildLiveSceneSnapshot(api);
+        if (
+          forceIfPendingTimer ||
+          snapshot.textWasMerged ||
+          snapshot.emittedFingerprint !== lastEmittedFingerprintRef.current
+        ) {
+          if (!snapshot.textWasMerged) {
+            lastReportedVersionRef.current = snapshot.canvasVersion;
+            lastReportedFingerprintRef.current = snapshot.canvasFingerprint;
+          }
+          lastEmittedFingerprintRef.current = snapshot.emittedFingerprint;
+          lastKnownSceneJsonRef.current = snapshot.serializedJson;
+          onDraftChangeRef.current({
+            noteId: targetNoteId,
+            serializedJson: snapshot.serializedJson,
+            elementsCount: snapshot.elementsCount,
+            sceneVersion: snapshot.sceneVersion,
+          });
+        }
+      } catch {
+        // Canvas API may already be torn down
+      }
+    },
+    [buildLiveSceneSnapshot]
+  );
+
   useEffect(() => {
-    return () => {
+    const cleanupNoteId = note.id;
+    const cleanupDiscardVersion = discardVersion;
+
+    const handlePageHideOrUnload = () => {
+      const hadPendingTimer = draftSyncTimerRef.current !== null;
       if (draftSyncTimerRef.current) {
         clearTimeout(draftSyncTimerRef.current);
         draftSyncTimerRef.current = null;
       }
+      if (latestDiscardVersionRef.current !== cleanupDiscardVersion) return;
+      flushLiveCanvasNow(cleanupNoteId, hadPendingTimer);
     };
-  }, [note.id, discardVersion]);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        handlePageHideOrUnload();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHideOrUnload);
+    window.addEventListener('beforeunload', handlePageHideOrUnload);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHideOrUnload);
+      window.removeEventListener('beforeunload', handlePageHideOrUnload);
+
+      const hadPendingTimer = draftSyncTimerRef.current !== null;
+      if (draftSyncTimerRef.current) {
+        clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      const isDiscarding = latestDiscardVersionRef.current !== cleanupDiscardVersion;
+      if (isDiscarding) return;
+      flushLiveCanvasNow(cleanupNoteId, hadPendingTimer);
+    };
+  }, [note.id, discardVersion, flushLiveCanvasNow]);
 
   useEffect(() => {
     if (!penMenuOpen && spenProbeActive) {
@@ -1000,21 +1107,46 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
   }, [rawJson]);
 
   const lastReportedVersionRef = useRef<number>(getComparableSceneVersion(initialData.elements));
+  if (lastReportedFingerprintRef.current === '') {
+    const initFp = computeSceneFingerprint(initialData.elements);
+    lastReportedFingerprintRef.current = initFp;
+    lastEmittedFingerprintRef.current = initFp;
+  }
   const lastKnownSceneJsonRef = useRef<string>(sourceJson);
 
   useEffect(() => {
     lastKnownSceneJsonRef.current = sourceJson;
     lastReportedVersionRef.current = getComparableSceneVersion(initialData.elements);
+    const initFp = computeSceneFingerprint(initialData.elements);
+    lastReportedFingerprintRef.current = initFp;
+    lastEmittedFingerprintRef.current = initFp;
   }, [note.id, discardVersion]);
 
   useEffect(() => {
-    if (draft) return;
-    if (rawJson === lastKnownSceneJsonRef.current) return;
-
     const api = excalidrawAPIRef.current;
     if (!api) return;
     const appState = api.getAppState();
-    if (appState.cursorButton === 'down' || appState.editingTextElement) return;
+    const liveCanvasFingerprint = computeSceneFingerprint(api.getSceneElementsIncludingDeleted());
+    const hasOpenTextEditor = Boolean(
+      appState.editingTextElement ||
+        canvasWrapperRef.current?.querySelector('textarea.excalidraw-wysiwyg')
+    );
+
+    if (
+      !shouldApplyRemoteScene({
+        hasDraft: Boolean(draft),
+        hasPendingDraftFlush:
+          draftSyncTimerRef.current !== null || pendingDraftFlushCountRef.current > 0,
+        isPointerDown: appState.cursorButton === 'down',
+        isEditingText: hasOpenTextEditor,
+        rawJson,
+        lastKnownSceneJson: lastKnownSceneJsonRef.current,
+        liveCanvasFingerprint,
+        lastReportedFingerprint: lastReportedFingerprintRef.current,
+      })
+    ) {
+      return;
+    }
 
     try {
       const parsed = JSON.parse(rawJson);
@@ -1030,6 +1162,9 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       lastKnownSceneJsonRef.current = rawJson;
       const nextVersion = getComparableSceneVersion(restored.elements);
       lastReportedVersionRef.current = nextVersion;
+      const nextFp = computeSceneFingerprint(restored.elements);
+      lastReportedFingerprintRef.current = nextFp;
+      lastEmittedFingerprintRef.current = nextFp;
 
       const fileList = Object.values(restored.files ?? {});
       if (fileList.length > 0) {
@@ -1357,6 +1492,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
               captureUpdate: CaptureUpdateAction.NEVER,
             });
             lastReportedVersionRef.current = getComparableSceneVersion(restoredElements);
+            lastReportedFingerprintRef.current = computeSceneFingerprint(restoredElements);
           },
           onRemoteElements: (remoteElements) => {
             if (collabSessionRef.current !== session) return;
@@ -1376,6 +1512,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
             const nextVersion = getComparableSceneVersion(reconciled);
             lastReportedVersionRef.current = nextVersion;
+            lastReportedFingerprintRef.current = computeSceneFingerprint(reconciled);
 
             currentApi.updateScene({
               elements: reconciled,
@@ -1388,13 +1525,21 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
               const activeCount = reconciled.filter((el) => !el.isDeleted).length;
               const serializedJson = serializeAsJSON(reconciled, appState, files, 'local');
               lastKnownSceneJsonRef.current = serializedJson;
+              pendingDraftFlushCountRef.current += 1;
               queueMicrotask(() => {
-                onDraftChangeRef.current({
-                  noteId: targetNoteId,
-                  serializedJson,
-                  elementsCount: activeCount,
-                  sceneVersion: nextVersion,
-                });
+                try {
+                  onDraftChangeRef.current({
+                    noteId: targetNoteId,
+                    serializedJson,
+                    elementsCount: activeCount,
+                    sceneVersion: nextVersion,
+                  });
+                } finally {
+                  pendingDraftFlushCountRef.current = Math.max(
+                    0,
+                    pendingDraftFlushCountRef.current - 1
+                  );
+                }
               });
             }
           },
@@ -1610,6 +1755,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           captureUpdate: CaptureUpdateAction.NEVER,
         });
         lastReportedVersionRef.current = getComparableSceneVersion(snapshot.elements);
+        lastReportedFingerprintRef.current = computeSceneFingerprint(snapshot.elements);
       }
 
       if (collabParticipantsRef.current.length > 0) {
@@ -1892,7 +2038,8 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       elements: readonly ExcalidrawElement[],
       appState: AppState,
       files: BinaryFiles,
-      version: number
+      version: number,
+      fingerprint: string
     ) => {
       if (draftSyncTimerRef.current) {
         clearTimeout(draftSyncTimerRef.current);
@@ -1900,16 +2047,25 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       }
       rememberLegalPadColorFromScene(elements, appState);
       lastReportedVersionRef.current = version;
+      lastReportedFingerprintRef.current = fingerprint;
       const activeElements = elements.filter((el) => !el.isDeleted);
       const serializedJson = serializeAsJSON(elements, appState, files, 'local');
       lastKnownSceneJsonRef.current = serializedJson;
+      pendingDraftFlushCountRef.current += 1;
       queueMicrotask(() => {
-        onDraftChangeRef.current({
-          noteId: targetNoteId,
-          serializedJson,
-          elementsCount: activeElements.length,
-          sceneVersion: version,
-        });
+        try {
+          if (noteIdRef.current === targetNoteId) {
+            lastEmittedFingerprintRef.current = fingerprint;
+          }
+          onDraftChangeRef.current({
+            noteId: targetNoteId,
+            serializedJson,
+            elementsCount: activeElements.length,
+            sceneVersion: version,
+          });
+        } finally {
+          pendingDraftFlushCountRef.current = Math.max(0, pendingDraftFlushCountRef.current - 1);
+        }
       });
     },
     []
@@ -1940,10 +2096,11 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         });
       }
 
-      const version = getComparableSceneVersion(elements);
-      if (version === lastReportedVersionRef.current) {
+      const fingerprint = computeSceneFingerprint(elements);
+      if (fingerprint === lastReportedFingerprintRef.current) {
         return;
       }
+      const version = getComparableSceneVersion(elements);
 
       const targetNoteId = noteIdRef.current;
 
@@ -1972,6 +2129,7 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
 
       if (isGuestCollabRef.current) {
         lastReportedVersionRef.current = version;
+        lastReportedFingerprintRef.current = fingerprint;
         return;
       }
 
@@ -1985,20 +2143,22 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
           const api = excalidrawAPIRef.current;
           if (!api || noteIdRef.current !== targetNoteId) return;
           const liveElements = api.getSceneElementsIncludingDeleted();
+          const liveFingerprint = computeSceneFingerprint(liveElements);
+          if (liveFingerprint === lastReportedFingerprintRef.current) return;
           const liveVersion = getComparableSceneVersion(liveElements);
-          if (liveVersion === lastReportedVersionRef.current) return;
           flushDraftSnapshot(
             targetNoteId,
             liveElements,
             api.getAppState(),
             api.getFiles(),
-            liveVersion
+            liveVersion,
+            liveFingerprint
           );
         }, 250);
         return;
       }
 
-      flushDraftSnapshot(targetNoteId, elements, appState, files, version);
+      flushDraftSnapshot(targetNoteId, elements, appState, files, version, fingerprint);
     },
     [broadcastLocalChanges, flushDraftSnapshot, syncDesktopStylePanelPresence]
   );
@@ -2055,17 +2215,15 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
       }
       return;
     }
-    const elements = api.getSceneElements();
-    const allElements = api.getSceneElementsIncludingDeleted();
-    const appState = api.getAppState();
-    const files = api.getFiles();
-    const activeCount = elements.filter((el) => !el.isDeleted).length;
-    const json = serializeAsJSON(elements, appState, files, 'local');
-    const nextVersion = getComparableSceneVersion(allElements);
-    lastKnownSceneJsonRef.current = json;
-    lastReportedVersionRef.current = nextVersion;
-    onSaveNowRef.current(json, activeCount, nextVersion);
-  }, [draft]);
+    const snapshot = buildLiveSceneSnapshot(api);
+    if (!snapshot.textWasMerged) {
+      lastReportedVersionRef.current = snapshot.canvasVersion;
+      lastReportedFingerprintRef.current = snapshot.canvasFingerprint;
+    }
+    lastEmittedFingerprintRef.current = snapshot.emittedFingerprint;
+    lastKnownSceneJsonRef.current = snapshot.serializedJson;
+    onSaveNowRef.current(snapshot.serializedJson, snapshot.elementsCount, snapshot.sceneVersion);
+  }, [buildLiveSceneSnapshot, draft]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

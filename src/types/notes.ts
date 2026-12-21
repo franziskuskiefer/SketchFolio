@@ -28,4 +28,10 @@ export interface PendingNoteDraft {
   serializedJson: string;
   elementsCount: number;
   sceneVersion: number;
+  /** Monotonic local revision so out-of-order saves/deletes never clobber newer edits. */
+  revision?: number;
+  /** Drive modifiedTime this draft is based on, preserved across reloads for conflict detection. */
+  baseModifiedTime?: string;
+  /** Epoch ms when the draft was last updated locally. */
+  updatedAt?: number;
 }
