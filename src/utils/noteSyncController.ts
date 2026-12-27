@@ -178,6 +178,17 @@ export function shouldOverwriteNoteContentFromRemote(params: {
 }
 
 /**
+ * Prevents mounting Excalidraw with a synthetic empty document when a note's real
+ * content has not been loaded yet (or failed to load) and no local draft exists.
+ */
+export function shouldRenderWorkspaceEditor(params: {
+  hasContent: boolean;
+  hasDraft: boolean;
+}): boolean {
+  return params.hasContent || params.hasDraft;
+}
+
+/**
  * Merges persisted IndexedDB drafts with in-memory drafts without ever discarding
  * a draft solely because a workspace listing was partial or deleted remotely.
  */

@@ -9,12 +9,14 @@ import {
   shouldApplyRemoteScene,
   shouldClearDraftAfterSave,
   shouldOverwriteNoteContentFromRemote,
+  shouldRenderWorkspaceEditor,
   shouldRetainRestoredDraft,
   stampDraftRevision,
   type DraftBackupAdapter,
   type NoteSyncTransport,
   type SyncConflictInfo,
 } from './noteSyncController';
+import { DriveApiError, formatDriveErrorMessage } from '../services/googleDrive';
 
 function makeDraft(overrides: Partial<PendingNoteDraft> = {}): PendingNoteDraft {
   return {
@@ -367,6 +369,24 @@ describe('conflict and backup merge helpers', () => {
         hasConflict: true,
       })
     ).toBe(false);
+  });
+
+  it('never renders the editor with an empty fallback when neither content nor draft is loaded', () => {
+    expect(shouldRenderWorkspaceEditor({ hasContent: false, hasDraft: false })).toBe(false);
+    expect(shouldRenderWorkspaceEditor({ hasContent: true, hasDraft: false })).toBe(true);
+    expect(shouldRenderWorkspaceEditor({ hasContent: false, hasDraft: true })).toBe(true);
+    expect(shouldRenderWorkspaceEditor({ hasContent: true, hasDraft: true })).toBe(true);
+  });
+
+  it('formats Google Drive 404 File not found errors with an actionable explanation', () => {
+    const err = new DriveApiError('File not found: 1A3hjqjQqEmQAevsfAxNHvQelQAGE8uC', 404);
+    const msg = formatDriveErrorMessage(err);
+    expect(msg).toMatch(/deleted/i);
+    expect(msg).toMatch(/Import/i);
+    expect(msg).not.toContain('1A3hjqjQqEmQAevsfAxNHvQelQAGE8uC');
+
+    const generic = new DriveApiError('Rate limit exceeded', 429);
+    expect(formatDriveErrorMessage(generic)).toBe('Rate limit exceeded');
   });
 });
 

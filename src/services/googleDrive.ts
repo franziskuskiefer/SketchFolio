@@ -22,6 +22,19 @@ export class DriveApiError extends Error {
   }
 }
 
+export function formatDriveErrorMessage(
+  err: unknown,
+  fallback = 'Google Drive operation failed.'
+): string {
+  if (err instanceof DriveApiError && err.status === 404) {
+    if (/file not found/i.test(err.message)) {
+      return 'File not found in Google Drive. It may have been deleted, moved, or copied into Drive outside SketchFolio (use Import in SketchFolio so the app has access to it).';
+    }
+    return 'This item could not be found in Google Drive. It may have been deleted or moved.';
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
 interface RawDriveFile {
   id: string;
   name: string;

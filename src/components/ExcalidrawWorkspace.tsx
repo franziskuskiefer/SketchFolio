@@ -1008,8 +1008,10 @@ export const ExcalidrawWorkspace: React.FC<ExcalidrawWorkspaceProps> = ({
         draftSyncTimerRef.current = null;
       }
       const isDiscarding = latestDiscardVersionRef.current !== cleanupDiscardVersion;
-      if (isDiscarding) return;
-      flushLiveCanvasNow(cleanupNoteId, hadPendingTimer);
+      if (!isDiscarding) {
+        flushLiveCanvasNow(cleanupNoteId, hadPendingTimer);
+      }
+      excalidrawAPIRef.current = null;
     };
   }, [note.id, discardVersion, flushLiveCanvasNow]);
 

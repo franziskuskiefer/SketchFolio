@@ -20,10 +20,12 @@ import {
   preloadGoogleIdentityServices,
 } from './services/googleAuth';
 import {
+  DriveApiError,
   DriveAuthError,
   createDriveNotebook,
   createDriveNote,
   ensureRootFolder,
+  formatDriveErrorMessage,
   getDriveFileModifiedTime,
   getDriveNoteContent,
   listWorkspaceItems,
@@ -52,6 +54,7 @@ import {
   mergeBackupDraftsWithMemory,
   shouldClearDraftAfterSave,
   shouldOverwriteNoteContentFromRemote,
+  shouldRenderWorkspaceEditor,
   shouldRetainRestoredDraft,
   stampDraftRevision,
 } from './utils/noteSyncController';
@@ -358,8 +361,7 @@ export default function App() {
       setAuthError(err.message);
       return;
     }
-    const msg = err instanceof Error ? err.message : 'Google Drive operation failed.';
-    setWorkspaceError(msg);
+    setWorkspaceError(formatDriveErrorMessage(err));
   }, []);
 
   const loadWorkspace = useCallback(
@@ -560,6 +562,13 @@ export default function App() {
                   setActiveNoteId(targetActiveId);
                 }
               } catch (noteErr) {
+                if (noteErr instanceof DriveApiError && noteErr.status === 404) {
+                  if (!latestDraftsRef.current[targetActiveId]) {
+                    setActiveNoteId(null);
+                  }
+                  setWorkspaceError(formatDriveErrorMessage(noteErr));
+                  return;
+                }
                 if (restoreLastLocation) {
                   setActiveNoteId(null);
                   throw noteErr;
@@ -1183,7 +1192,7 @@ export default function App() {
         failBackgroundOp(opId, failureLabel, 'Session expired — tap Reconnect Drive.');
         return;
       }
-      const msg = err instanceof Error ? err.message : 'Google Drive operation failed.';
+      const msg = formatDriveErrorMessage(err);
       failBackgroundOp(opId, failureLabel, msg);
     },
     [failBackgroundOp]
@@ -1644,6 +1653,7 @@ export default function App() {
         );
         if (rootFolderIdRef.current !== currentRootId) return;
         loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
+        noteContentsRef.current = { ...noteContentsRef.current, [created.id]: contentJson };
         setNoteContents((prev) => ({ ...prev, [created.id]: contentJson }));
         insertItemOptimistically(created, currentRootId);
 
@@ -2353,20 +2363,53 @@ export default function App() {
 
         <main className="relative z-0 min-w-0 flex-1 overflow-hidden">
           {activeNote ? (
-            isLoadingNote && noteContents[activeNote.id] === undefined ? (
-              <div className="flex h-full items-center justify-center bg-slate-50 dark:bg-slate-950">
-                <div className="text-center">
-                  <RefreshCw className="mx-auto h-6 w-6 animate-spin text-indigo-600" />
-                  <p className="mt-2.5 text-xs font-medium text-slate-600 dark:text-slate-300">
-                    Loading &ldquo;{activeNote.displayName}&rdquo; from Google Drive...
-                  </p>
-                </div>
+            !shouldRenderWorkspaceEditor({
+              hasContent: noteContents[activeNote.id] !== undefined,
+              hasDraft: Boolean(drafts[activeNote.id]),
+            }) ? (
+              <div className="flex h-full items-center justify-center bg-slate-50 px-6 dark:bg-slate-950">
+                {isLoadingNote ? (
+                  <div className="text-center">
+                    <RefreshCw className="mx-auto h-6 w-6 animate-spin text-indigo-600" />
+                    <p className="mt-2.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+                      Loading &ldquo;{activeNote.displayName}&rdquo; from Google Drive...
+                    </p>
+                  </div>
+                ) : (
+                  <div className="max-w-sm rounded-xl border border-slate-200 bg-white p-5 text-center shadow-xs dark:border-slate-800 dark:bg-slate-900">
+                    <AlertCircle className="mx-auto h-6 w-6 text-rose-500" />
+                    <p className="mt-2 text-sm font-medium text-slate-900 dark:text-slate-100">
+                      Couldn&rsquo;t load &ldquo;{activeNote.displayName}&rdquo;
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      This note was not loaded from Google Drive yet, so it wasn&rsquo;t opened as blank to protect your data.
+                    </p>
+                    <div className="mt-4 flex items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleSelectNote(activeNote.id)}
+                        className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
+                      >
+                        Retry
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectContainer(activeNote.parentId || rootFolderId)}
+                        className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <ExcalidrawWorkspace
+                key={activeNote.id}
                 note={activeNote}
                 rawJson={
                   noteContents[activeNote.id] ??
+                  drafts[activeNote.id]?.serializedJson ??
                   '{"type":"excalidraw","version":2,"elements":[],"appState":{"viewBackgroundColor":"#ffffff"},"files":{}}'
                 }
                 draft={drafts[activeNote.id]}
