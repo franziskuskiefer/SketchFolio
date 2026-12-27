@@ -8,6 +8,9 @@ import {
   mergeLiveTextEditorValue,
   shouldApplyRemoteScene,
   shouldClearDraftAfterSave,
+  shouldEmitUnmountSnapshot,
+  shouldFlushLiveApiSnapshot,
+  shouldIgnoreCanvasChange,
   shouldOverwriteNoteContentFromRemote,
   shouldRenderWorkspaceEditor,
   shouldRetainRestoredDraft,
@@ -817,3 +820,387 @@ describe('NoteSyncCoordinator concurrent editing and reconnect flows', () => {
     expect(session2.drafts['note-text']).toBeUndefined();
   });
 });
+
+describe('Excalidraw unmount and loading lifecycle guards', () => {
+  const importedElements = [
+    { id: 'r1', type: 'rectangle', version: 2, versionNonce: 101, isDeleted: false },
+    { id: 't1', type: 'text', version: 1, versionNonce: 102, isDeleted: false, text: 'Imported note', originalText: 'Imported note' },
+  ];
+  const importedFp = computeSceneFingerprint(importedElements);
+
+  it('ignores transient onChange emissions while loading or unmounted', () => {
+    expect(shouldIgnoreCanvasChange({ isLoading: true, isUnmounted: false })).toBe(true);
+    expect(shouldIgnoreCanvasChange({ isLoading: false, isUnmounted: true })).toBe(true);
+    expect(shouldIgnoreCanvasChange({ isLoading: true, isUnmounted: true })).toBe(true);
+    expect(shouldIgnoreCanvasChange({ isLoading: false, isUnmounted: false })).toBe(false);
+    expect(shouldIgnoreCanvasChange({})).toBe(false);
+  });
+
+  it('blocks live API flushes while loading or when API resets to empty after unmount', () => {
+    expect(
+      shouldFlushLiveApiSnapshot({
+        isLoading: true,
+        liveElementsCount: 0,
+        lastObservedElementsCount: 2,
+        lastObservedFingerprint: importedFp,
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(false);
+
+    // Simulates Excalidraw componentWillUnmount() replacing this.scene with new Scene()
+    expect(
+      shouldFlushLiveApiSnapshot({
+        isLoading: false,
+        liveElementsCount: 0,
+        lastObservedElementsCount: 2,
+        lastObservedFingerprint: importedFp,
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(false);
+
+    // Allows intentional Clear Canvas after handleCanvasChange observed 0 active elements
+    expect(
+      shouldFlushLiveApiSnapshot({
+        isLoading: false,
+        liveElementsCount: 0,
+        lastObservedElementsCount: 0,
+        lastObservedFingerprint: 'empty',
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(true);
+
+    // Allows normal live edits while mounted
+    expect(
+      shouldFlushLiveApiSnapshot({
+        isLoading: false,
+        liveElementsCount: 3,
+        lastObservedElementsCount: 2,
+        lastObservedFingerprint: importedFp,
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(true);
+  });
+
+  it('decides accurately whether unmount cleanup should emit last observed snapshot', () => {
+    expect(
+      shouldEmitUnmountSnapshot({
+        hasObservedSnapshot: false,
+        hadPendingTimer: false,
+        textWasMerged: false,
+        observedFingerprint: importedFp,
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(false);
+
+    expect(
+      shouldEmitUnmountSnapshot({
+        hasObservedSnapshot: true,
+        hadPendingTimer: false,
+        textWasMerged: false,
+        observedFingerprint: importedFp,
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(false);
+
+    expect(
+      shouldEmitUnmountSnapshot({
+        hasObservedSnapshot: true,
+        hadPendingTimer: true,
+        textWasMerged: false,
+        observedFingerprint: importedFp,
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(true);
+
+    expect(
+      shouldEmitUnmountSnapshot({
+        hasObservedSnapshot: true,
+        hadPendingTimer: false,
+        textWasMerged: true,
+        observedFingerprint: 'fp-with-text',
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(true);
+
+    expect(
+      shouldEmitUnmountSnapshot({
+        hasObservedSnapshot: true,
+        hadPendingTimer: false,
+        textWasMerged: false,
+        observedFingerprint: 'fp-new-stroke',
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(true);
+  });
+
+  it('never empties an imported .excalidraw file when opened and closed after Excalidraw resets its API', async () => {
+    const backup = createMemoryBackupAdapter();
+    let remoteJson = JSON.stringify({ type: 'excalidraw', version: 2, elements: importedElements, appState: {}, files: {} });
+    let remoteModifiedTime = 't1';
+    const updateRemoteContent = vi.fn(async (_tok: string, _noteId: string, json: string) => {
+      remoteJson = json;
+      remoteModifiedTime = 't2';
+      return { modifiedTime: remoteModifiedTime };
+    });
+
+    const transport: NoteSyncTransport = {
+      getToken: () => 'tok',
+      async getRemoteMeta() {
+        return { exists: true, modifiedTime: remoteModifiedTime };
+      },
+      async getRemoteContent() {
+        return remoteJson;
+      },
+      updateRemoteContent,
+      async listRemoteNoteIds() {
+        return new Set(['imported-1']);
+      },
+    };
+
+    const coordinator = new NoteSyncCoordinator({ transport, backup });
+    coordinator.loadedModifiedTimes['imported-1'] = 't1';
+
+    // Simulate opening the imported file: Excalidraw renders initialData, emits onChange matching importedFp
+    let lastObserved: { elements: typeof importedElements; fp: string; activeCount: number } | null = {
+      elements: importedElements,
+      fp: importedFp,
+      activeCount: importedElements.length,
+    };
+    const lastEmittedFp = importedFp;
+
+    // Simulate closing the file: React runs Excalidraw.componentWillUnmount() BEFORE useEffect cleanup,
+    // resetting Excalidraw's internal scene API to []
+    const tornDownApiElements: typeof importedElements = [];
+    const allowLiveFlush = shouldFlushLiveApiSnapshot({
+      isLoading: false,
+      liveElementsCount: tornDownApiElements.length,
+      lastObservedElementsCount: lastObserved.activeCount,
+      lastObservedFingerprint: lastObserved.fp,
+      lastEmittedFingerprint: lastEmittedFp,
+    });
+    expect(allowLiveFlush).toBe(false);
+
+    const allowUnmountEmit = shouldEmitUnmountSnapshot({
+      hasObservedSnapshot: Boolean(lastObserved),
+      hadPendingTimer: false,
+      textWasMerged: false,
+      observedFingerprint: lastObserved.fp,
+      lastEmittedFingerprint: lastEmittedFp,
+    });
+    expect(allowUnmountEmit).toBe(false);
+
+    // No overwrite was recorded or pushed to Drive
+    await coordinator.flushBeforeReload();
+    expect(updateRemoteContent).not.toHaveBeenCalled();
+
+    // Reopening still loads every imported element (fresh coordinator has no overwriting draft)
+    const reopened = new NoteSyncCoordinator({ transport, backup });
+    expect(reopened.drafts['imported-1']).toBeUndefined();
+    const reopenedContent = await transport.getRemoteContent('tok', 'imported-1');
+    const parsed = JSON.parse(reopenedContent);
+    expect(parsed.elements).toHaveLength(2);
+    expect(parsed.elements[1].text).toBe('Imported note');
+    lastObserved = null;
+  });
+
+  it('ignores transient empty onChange emitted with isLoading: true during initializeScene()', async () => {
+    const backup = createMemoryBackupAdapter();
+    let remoteJson = JSON.stringify({ elements: importedElements });
+    const updateRemoteContent = vi.fn(async (_tok: string, _noteId: string, json: string) => {
+      remoteJson = json;
+      return { modifiedTime: 't2' };
+    });
+
+    const coordinator = new NoteSyncCoordinator({
+      transport: {
+        getToken: () => 'tok',
+        async getRemoteMeta() {
+          return { exists: true, modifiedTime: 't1' };
+        },
+        async getRemoteContent() {
+          return remoteJson;
+        },
+        updateRemoteContent,
+        async listRemoteNoteIds() {
+          return new Set(['imported-loading']);
+        },
+      },
+      backup,
+    });
+
+    if (!shouldIgnoreCanvasChange({ isLoading: true, isUnmounted: false })) {
+      coordinator.recordLocalEdit(
+        makeDraft({
+          noteId: 'imported-loading',
+          serializedJson: JSON.stringify({ elements: [] }),
+          elementsCount: 0,
+        })
+      );
+    }
+
+    await coordinator.flushBeforeReload();
+    expect(updateRemoteContent).not.toHaveBeenCalled();
+    expect(JSON.parse(remoteJson).elements).toHaveLength(2);
+  });
+
+  it('flushes a mid-debounce stroke from lastObserved on close even when Excalidraw API resets to empty', async () => {
+    const backup = createMemoryBackupAdapter();
+    let remoteJson = JSON.stringify({ elements: importedElements });
+    const transport: NoteSyncTransport = {
+      getToken: () => 'tok',
+      async getRemoteMeta() {
+        return { exists: true, modifiedTime: 't1' };
+      },
+      async getRemoteContent() {
+        return remoteJson;
+      },
+      async updateRemoteContent(_tok, _noteId, json) {
+        remoteJson = json;
+        return { modifiedTime: 't2' };
+      },
+      async listRemoteNoteIds() {
+        return new Set(['imported-stroke']);
+      },
+    };
+
+    const coordinator = new NoteSyncCoordinator({ transport, backup });
+    coordinator.loadedModifiedTimes['imported-stroke'] = 't1';
+
+    const withNewStroke = [
+      ...importedElements,
+      { id: 'stroke-1', type: 'freedraw', version: 1, versionNonce: 999, isDeleted: false },
+    ];
+    const strokeFp = computeSceneFingerprint(withNewStroke);
+
+    // User closes mid-debounce (hadPendingTimer = true); Excalidraw API already reset to []
+    const shouldEmit = shouldEmitUnmountSnapshot({
+      hasObservedSnapshot: true,
+      hadPendingTimer: true,
+      textWasMerged: false,
+      observedFingerprint: strokeFp,
+      lastEmittedFingerprint: importedFp,
+    });
+    expect(shouldEmit).toBe(true);
+
+    const strokeDraft = coordinator.recordLocalEdit(
+      makeDraft({
+        noteId: 'imported-stroke',
+        serializedJson: JSON.stringify({ elements: withNewStroke }),
+        elementsCount: withNewStroke.length,
+      })
+    );
+    await coordinator.saveNote('imported-stroke', strokeDraft);
+
+    const parsed = JSON.parse(remoteJson);
+    expect(parsed.elements).toHaveLength(3);
+    expect(parsed.elements[2].id).toBe('stroke-1');
+  });
+
+  it('merges live WYSIWYG text captured via input events when closing before blur/commit', async () => {
+    const backup = createMemoryBackupAdapter();
+    let remoteJson = JSON.stringify({ elements: importedElements });
+    const transport: NoteSyncTransport = {
+      getToken: () => 'tok',
+      async getRemoteMeta() {
+        return { exists: true, modifiedTime: 't1' };
+      },
+      async getRemoteContent() {
+        return remoteJson;
+      },
+      async updateRemoteContent(_tok, _noteId, json) {
+        remoteJson = json;
+        return { modifiedTime: 't2' };
+      },
+      async listRemoteNoteIds() {
+        return new Set(['imported-text']);
+      },
+    };
+
+    const coordinator = new NoteSyncCoordinator({ transport, backup });
+    coordinator.loadedModifiedTimes['imported-text'] = 't1';
+
+    // Excalidraw destroyed textarea.excalidraw-wysiwyg and reset its scene to [] during unmount,
+    // so unmount cleanup merges from lastObserved + liveWysiwygDraftTextRef.
+    const liveWysiwygDraftText = { id: 't1', value: 'Edited before close' };
+    const merged = mergeLiveTextEditorValue(
+      importedElements,
+      liveWysiwygDraftText.id,
+      liveWysiwygDraftText.value
+    );
+    const mergedFp = computeSceneFingerprint(merged.elements);
+
+    expect(merged.changed).toBe(true);
+    expect(
+      shouldEmitUnmountSnapshot({
+        hasObservedSnapshot: true,
+        hadPendingTimer: false,
+        textWasMerged: merged.changed,
+        observedFingerprint: mergedFp,
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(true);
+
+    const textDraft = coordinator.recordLocalEdit(
+      makeDraft({
+        noteId: 'imported-text',
+        serializedJson: JSON.stringify({ elements: merged.elements }),
+        elementsCount: merged.elements.length,
+      })
+    );
+    await coordinator.saveNote('imported-text', textDraft);
+
+    const parsed = JSON.parse(remoteJson);
+    expect(parsed.elements[1].text).toBe('Edited before close');
+    expect(parsed.elements[1].originalText).toBe('Edited before close');
+  });
+
+  it('still persists an intentional Clear Canvas observed while mounted (isLoading: false)', async () => {
+    const backup = createMemoryBackupAdapter();
+    let remoteJson = JSON.stringify({ elements: importedElements });
+    const transport: NoteSyncTransport = {
+      getToken: () => 'tok',
+      async getRemoteMeta() {
+        return { exists: true, modifiedTime: 't1' };
+      },
+      async getRemoteContent() {
+        return remoteJson;
+      },
+      async updateRemoteContent(_tok, _noteId, json) {
+        remoteJson = json;
+        return { modifiedTime: 't2' };
+      },
+      async listRemoteNoteIds() {
+        return new Set(['imported-clear']);
+      },
+    };
+
+    const coordinator = new NoteSyncCoordinator({ transport, backup });
+    coordinator.loadedModifiedTimes['imported-clear'] = 't1';
+
+    // User clicks Clear Canvas while mounted -> handleCanvasChange fires with [] and isLoading: false
+    const clearedElements: typeof importedElements = [];
+    const clearedFp = computeSceneFingerprint(clearedElements);
+    expect(shouldIgnoreCanvasChange({ isLoading: false, isUnmounted: false })).toBe(false);
+    expect(
+      shouldEmitUnmountSnapshot({
+        hasObservedSnapshot: true,
+        hadPendingTimer: false,
+        textWasMerged: false,
+        observedFingerprint: clearedFp,
+        lastEmittedFingerprint: importedFp,
+      })
+    ).toBe(true);
+
+    const clearDraft = coordinator.recordLocalEdit(
+      makeDraft({
+        noteId: 'imported-clear',
+        serializedJson: JSON.stringify({ elements: clearedElements }),
+        elementsCount: 0,
+      })
+    );
+    await coordinator.saveNote('imported-clear', clearDraft);
+
+    expect(JSON.parse(remoteJson).elements).toHaveLength(0);
+  });
+});
+

@@ -189,6 +189,62 @@ export function shouldRenderWorkspaceEditor(params: {
 }
 
 /**
+ * Ignores transient Excalidraw onChange emissions emitted while initializeScene()
+ * is still loading or after the editor has started unmounting.
+ */
+export function shouldIgnoreCanvasChange(params: {
+  isLoading?: boolean;
+  isUnmounted?: boolean;
+}): boolean {
+  return Boolean(params.isLoading || params.isUnmounted);
+}
+
+/**
+ * Guards against reading a torn-down Excalidraw API (whose componentWillUnmount
+ * replaces `this.scene = new Scene()` and `this.files = {}` with empty objects)
+ * or a still-loading scene when flushing on pagehide/visibilitychange/beforeunload/save.
+ */
+export function shouldFlushLiveApiSnapshot(params: {
+  isLoading?: boolean;
+  liveElementsCount: number;
+  lastObservedElementsCount: number;
+  lastObservedFingerprint: string | null;
+  lastEmittedFingerprint: string;
+}): boolean {
+  if (params.isLoading) return false;
+  // An intentional Clear Canvas always flows through handleCanvasChange first,
+  // updating lastObservedElementsCount to 0. If the API suddenly reports 0 elements
+  // while the last observed scene was non-empty, treat it as an unmounted/reset scene.
+  if (
+    params.liveElementsCount === 0 &&
+    params.lastObservedElementsCount > 0 &&
+    params.lastObservedFingerprint === params.lastEmittedFingerprint
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Determines whether an unmount cleanup should emit the last observed live canvas
+ * snapshot (never re-reading Excalidraw's destroyed API).
+ */
+export function shouldEmitUnmountSnapshot(params: {
+  hasObservedSnapshot: boolean;
+  hadPendingTimer: boolean;
+  textWasMerged: boolean;
+  observedFingerprint: string;
+  lastEmittedFingerprint: string;
+}): boolean {
+  if (!params.hasObservedSnapshot) return false;
+  return (
+    params.hadPendingTimer ||
+    params.textWasMerged ||
+    params.observedFingerprint !== params.lastEmittedFingerprint
+  );
+}
+
+/**
  * Merges persisted IndexedDB drafts with in-memory drafts without ever discarding
  * a draft solely because a workspace listing was partial or deleted remotely.
  */
