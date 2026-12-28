@@ -51,7 +51,11 @@ import {
 } from './utils/draftBackup';
 import {
   computeConflictDecision,
+  isNotFoundError,
   mergeBackupDraftsWithMemory,
+  shouldAcceptDraftChange,
+  shouldAutoPurgeOrphanedDraft,
+  shouldAutoRetryDraft,
   shouldClearDraftAfterSave,
   shouldOverwriteNoteContentFromRemote,
   shouldRenderWorkspaceEditor,
@@ -191,8 +195,11 @@ export default function App() {
   const inFlightSavePromisesRef = useRef<
     Map<string, Promise<'saved' | 'conflict' | 'error' | 'skipped'>>
   >(new Map());
+  const [remoteDeletedNoteIds, setRemoteDeletedNoteIds] = useState<string[]>([]);
   const draftRevisionRef = useRef<number>(0);
   const conflictNoteIdsRef = useRef<Set<string>>(new Set());
+  const remoteDeletedNoteIdsRef = useRef<Set<string>>(new Set());
+  const deletingNoteIdsRef = useRef<Set<string>>(new Set());
   const autosaveEnabledRef = useRef(autosaveEnabled);
   autosaveEnabledRef.current = autosaveEnabled;
   const hasEnteredWorkspaceRef = useRef(hasEnteredWorkspace);
@@ -565,6 +572,16 @@ export default function App() {
                 if (noteErr instanceof DriveApiError && noteErr.status === 404) {
                   if (!latestDraftsRef.current[targetActiveId]) {
                     setActiveNoteId(null);
+                    setItems((prev) => {
+                      if (!prev[targetActiveId]) return prev;
+                      const next = { ...prev };
+                      delete next[targetActiveId];
+                      return next;
+                    });
+                    delete loadedModifiedTimeRef.current[targetActiveId];
+                  } else {
+                    remoteDeletedNoteIdsRef.current.add(targetActiveId);
+                    setRemoteDeletedNoteIds(Array.from(remoteDeletedNoteIdsRef.current));
                   }
                   setWorkspaceError(formatDriveErrorMessage(noteErr));
                   return;
@@ -621,16 +638,87 @@ export default function App() {
     }
   }, []);
 
+  const markNoteRemoteDeleted = useCallback((noteId: string) => {
+    if (!remoteDeletedNoteIdsRef.current.has(noteId)) {
+      remoteDeletedNoteIdsRef.current.add(noteId);
+      setRemoteDeletedNoteIds(Array.from(remoteDeletedNoteIdsRef.current));
+    }
+  }, []);
+
+  const clearNoteRemoteDeleted = useCallback((noteId: string) => {
+    if (remoteDeletedNoteIdsRef.current.delete(noteId)) {
+      setRemoteDeletedNoteIds(Array.from(remoteDeletedNoteIdsRef.current));
+    }
+  }, []);
+
+  const purgeLocalNoteDraft = useCallback(
+    (noteId: string) => {
+      clearNoteAutosaveTimer(noteId);
+      conflictNoteIdsRef.current.delete(noteId);
+      clearNoteRemoteDeleted(noteId);
+      delete latestDraftsRef.current[noteId];
+      delete loadedModifiedTimeRef.current[noteId];
+      void deletePendingDraftBackup(noteId);
+      setDrafts((prev) => {
+        if (!prev[noteId]) return prev;
+        const next = { ...prev };
+        delete next[noteId];
+        return next;
+      });
+      setSaveStatusByNote((prev) => {
+        if (!(noteId in prev)) return prev;
+        const next = { ...prev };
+        delete next[noteId];
+        return next;
+      });
+      setSaveErrorByNote((prev) => {
+        if (!(noteId in prev)) return prev;
+        const next = { ...prev };
+        delete next[noteId];
+        return next;
+      });
+    },
+    [clearNoteAutosaveTimer, clearNoteRemoteDeleted]
+  );
+
+  const handleConfirmedRemoteDeleted = useCallback(
+    (noteId: string, draftToSave: PendingNoteDraft): 'error' | 'skipped' => {
+      clearNoteAutosaveTimer(noteId);
+      if (
+        shouldAutoPurgeOrphanedDraft({
+          existsInListing: Boolean(itemsRef.current[noteId]),
+          elementsCount: draftToSave.elementsCount,
+        })
+      ) {
+        purgeLocalNoteDraft(noteId);
+        return 'skipped';
+      }
+      markNoteRemoteDeleted(noteId);
+      setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
+      setSaveErrorByNote((prev) => ({
+        ...prev,
+        [noteId]:
+          'This note was deleted or moved to Trash in Google Drive. Save a copy or discard local edits.',
+      }));
+      return 'error';
+    },
+    [clearNoteAutosaveTimer, markNoteRemoteDeleted, purgeLocalNoteDraft]
+  );
+
   const performSaveNote = useCallback(
     async (
       noteId: string,
       draftToSave: PendingNoteDraft,
       options?: { skipConflictCheck?: boolean }
     ): Promise<'saved' | 'conflict' | 'error' | 'skipped'> => {
-      if (inFlightSaveRef.current.has(noteId)) {
-        return 'skipped';
-      }
-      if (!options?.skipConflictCheck && conflictNoteIdsRef.current.has(noteId)) {
+      if (
+        !shouldAutoRetryDraft({
+          hasConflict: !options?.skipConflictCheck && conflictNoteIdsRef.current.has(noteId),
+          isRemoteDeleted: remoteDeletedNoteIdsRef.current.has(noteId),
+          isDeleting: deletingNoteIdsRef.current.has(noteId),
+          isInFlight: inFlightSaveRef.current.has(noteId),
+        })
+      ) {
         return 'skipped';
       }
 
@@ -667,13 +755,7 @@ export default function App() {
               remoteExists: remoteMeta.exists,
             });
             if (decision === 'remoteDeleted') {
-              setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
-              setSaveErrorByNote((prev) => ({
-                ...prev,
-                [noteId]:
-                  'This note was deleted or moved to Trash in Google Drive. Duplicate or export it to keep your edits.',
-              }));
-              return 'error';
+              return handleConfirmedRemoteDeleted(noteId, draftToSave);
             }
 
             if (decision === 'conflict' && remoteMeta.modifiedTime) {
@@ -766,6 +848,9 @@ export default function App() {
 
           return 'saved';
         } catch (err) {
+          if (isNotFoundError(err)) {
+            return handleConfirmedRemoteDeleted(noteId, draftToSave);
+          }
           const message =
             err instanceof Error ? err.message : 'Failed to save note to Google Drive.';
           setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
@@ -781,7 +866,7 @@ export default function App() {
       inFlightSavePromisesRef.current.set(noteId, runPromise);
       return runPromise;
     },
-    [clearNoteAutosaveTimer, handleDriveFailure]
+    [clearNoteAutosaveTimer, handleConfirmedRemoteDeleted, handleDriveFailure]
   );
 
   const handleLogin = async () => {
@@ -798,7 +883,16 @@ export default function App() {
 
       if (wasInWorkspace) {
         for (const [noteId, pending] of Object.entries(latestDraftsRef.current)) {
-          if (conflictNoteIdsRef.current.has(noteId)) continue;
+          if (
+            !shouldAutoRetryDraft({
+              hasConflict: conflictNoteIdsRef.current.has(noteId),
+              isRemoteDeleted: remoteDeletedNoteIdsRef.current.has(noteId),
+              isDeleting: deletingNoteIdsRef.current.has(noteId),
+              isInFlight: inFlightSaveRef.current.has(noteId),
+            })
+          ) {
+            continue;
+          }
           clearNoteAutosaveTimer(noteId);
           await performSaveNote(noteId, pending);
         }
@@ -807,7 +901,16 @@ export default function App() {
         await loadWorkspace(result.accessToken, true);
         if (autosaveEnabledRef.current) {
           for (const [noteId, pending] of Object.entries(latestDraftsRef.current)) {
-            if (conflictNoteIdsRef.current.has(noteId)) continue;
+            if (
+              !shouldAutoRetryDraft({
+                hasConflict: conflictNoteIdsRef.current.has(noteId),
+                isRemoteDeleted: remoteDeletedNoteIdsRef.current.has(noteId),
+                isDeleting: deletingNoteIdsRef.current.has(noteId),
+                isInFlight: inFlightSaveRef.current.has(noteId),
+              })
+            ) {
+              continue;
+            }
             clearNoteAutosaveTimer(noteId);
             await performSaveNote(noteId, pending);
           }
@@ -835,6 +938,9 @@ export default function App() {
 
   const handleDraftChange = useCallback(
     (incomingDraft: PendingNoteDraft) => {
+      if (!shouldAcceptDraftChange({ isDeleting: deletingNoteIdsRef.current.has(incomingDraft.noteId) })) {
+        return;
+      }
       const nextDraft = stampDraftRevision(incomingDraft, {
         nextRevision: ++draftRevisionRef.current,
         existingDraft: latestDraftsRef.current[incomingDraft.noteId],
@@ -852,6 +958,16 @@ export default function App() {
         setSaveErrorByNote((prev) => ({
           ...prev,
           [nextDraft.noteId]: 'Sync conflict — click Retry save to resolve.',
+        }));
+        return;
+      }
+
+      if (remoteDeletedNoteIdsRef.current.has(nextDraft.noteId)) {
+        setSaveStatusByNote((prev) => ({ ...prev, [nextDraft.noteId]: 'error' }));
+        setSaveErrorByNote((prev) => ({
+          ...prev,
+          [nextDraft.noteId]:
+            'This note was deleted or moved to Trash in Google Drive. Save a copy or discard local edits.',
         }));
         return;
       }
@@ -918,6 +1034,9 @@ export default function App() {
     bgOpTimersRef.current.clear();
     setBackgroundOps([]);
     conflictNoteIdsRef.current.clear();
+    remoteDeletedNoteIdsRef.current.clear();
+    deletingNoteIdsRef.current.clear();
+    setRemoteDeletedNoteIds([]);
     latestDraftsRef.current = {};
     await clearAllPendingDraftBackups();
     try {
@@ -1001,10 +1120,27 @@ export default function App() {
     try {
       const remoteMeta = await getDriveFileModifiedTime(token, noteId);
       if (!remoteMeta.exists) {
-        if (!hasDraft && cachedContent === undefined && activeNoteIdRef.current === noteId) {
-          setActiveNoteId(null);
+        if (!hasDraft && cachedContent === undefined) {
+          if (activeNoteIdRef.current === noteId) {
+            setActiveNoteId(null);
+          }
+          setItems((prev) => {
+            if (!prev[noteId]) return prev;
+            const next = { ...prev };
+            delete next[noteId];
+            return next;
+          });
+          delete loadedModifiedTimeRef.current[noteId];
+          setWorkspaceError('This note no longer exists in Google Drive and was removed from the list.');
+        } else {
+          markNoteRemoteDeleted(noteId);
+          setSaveStatusByNote((prev) => ({ ...prev, [noteId]: 'error' }));
+          setSaveErrorByNote((prev) => ({
+            ...prev,
+            [noteId]:
+              'This note was deleted or moved to Trash in Google Drive. Save a copy or discard local edits.',
+          }));
         }
-        setWorkspaceError('This note no longer exists in Google Drive.');
         return;
       }
 
@@ -1436,9 +1572,17 @@ export default function App() {
     const prevActiveNoteId = activeNoteId;
     const prevSelectedContainerId = selectedContainerId;
 
+    const deletedDraftsSnapshot: Record<string, PendingNoteDraft> = {};
     for (const id of affectedIds) {
+      deletingNoteIdsRef.current.add(id);
       clearNoteAutosaveTimer(id);
+      conflictNoteIdsRef.current.delete(id);
+      clearNoteRemoteDeleted(id);
+      if (latestDraftsRef.current[id]) {
+        deletedDraftsSnapshot[id] = latestDraftsRef.current[id];
+      }
       delete latestDraftsRef.current[id];
+      delete loadedModifiedTimeRef.current[id];
     }
 
     setWorkspaceError(null);
@@ -1451,6 +1595,27 @@ export default function App() {
       setSelectedContainerId(target.parentId || currentRootId);
     }
     setDrafts((prev) => {
+      const next = { ...prev };
+      for (const id of affectedIds) {
+        delete next[id];
+      }
+      return next;
+    });
+    setNoteContents((prev) => {
+      const next = { ...prev };
+      for (const id of affectedIds) {
+        delete next[id];
+      }
+      return next;
+    });
+    setSaveStatusByNote((prev) => {
+      const next = { ...prev };
+      for (const id of affectedIds) {
+        delete next[id];
+      }
+      return next;
+    });
+    setSaveErrorByNote((prev) => {
       const next = { ...prev };
       for (const id of affectedIds) {
         delete next[id];
@@ -1487,8 +1652,27 @@ export default function App() {
         if (rootFolderIdRef.current !== currentRootId) return;
         finishBackgroundOp(opId, `Moved "${target.displayName}" to Trash`);
       } catch (err) {
+        if (isNotFoundError(err)) {
+          for (const id of affectedIds) {
+            void deletePendingDraftBackup(id);
+          }
+          if (rootFolderIdRef.current === currentRootId) {
+            finishBackgroundOp(opId, `Removed "${target.displayName}" (already deleted in Drive)`);
+          }
+          return;
+        }
+        for (const id of affectedIds) {
+          deletingNoteIdsRef.current.delete(id);
+        }
         if (rootFolderIdRef.current === currentRootId) {
           setItems(prevItemsSnapshot);
+          if (Object.keys(deletedDraftsSnapshot).length > 0) {
+            latestDraftsRef.current = {
+              ...deletedDraftsSnapshot,
+              ...latestDraftsRef.current,
+            };
+            setDrafts((prev) => ({ ...deletedDraftsSnapshot, ...prev }));
+          }
           if (prevActiveNoteId && affectedIds.has(prevActiveNoteId) && !activeNoteIdRef.current) {
             setActiveNoteId(prevActiveNoteId);
           }
@@ -1708,7 +1892,11 @@ export default function App() {
     const currentNoteId = activeNoteIdRef.current;
     if (currentNoteId) {
       const pending = latestDraftsRef.current[currentNoteId];
-      if (pending) {
+      if (
+        pending &&
+        !remoteDeletedNoteIdsRef.current.has(currentNoteId) &&
+        !deletingNoteIdsRef.current.has(currentNoteId)
+      ) {
         conflictNoteIdsRef.current.delete(currentNoteId);
         if (autosaveEnabledRef.current) {
           clearNoteAutosaveTimer(currentNoteId);
@@ -1932,7 +2120,16 @@ export default function App() {
     if (token && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       const entries = Object.entries(latestDraftsRef.current);
       for (const [id, pending] of entries) {
-        if (conflictNoteIdsRef.current.has(id)) continue;
+        if (
+          !shouldAutoRetryDraft({
+            hasConflict: conflictNoteIdsRef.current.has(id),
+            isRemoteDeleted: remoteDeletedNoteIdsRef.current.has(id),
+            isDeleting: deletingNoteIdsRef.current.has(id),
+            isInFlight: inFlightSaveRef.current.has(id),
+          })
+        ) {
+          continue;
+        }
         clearNoteAutosaveTimer(id);
         await performSaveNote(id, pending);
       }
@@ -1940,6 +2137,54 @@ export default function App() {
 
     await flushPendingDraftBackups();
   }, [clearNoteAutosaveTimer, performSaveNote]);
+
+  const handleRecoverMissingDraft = useCallback(
+    async (noteId: string) => {
+      const token = requireToken();
+      if (!token) return;
+      const draftToRecover = latestDraftsRef.current[noteId];
+      if (!draftToRecover) {
+        purgeLocalNoteDraft(noteId);
+        return;
+      }
+      const existingItem = itemsRef.current[noteId];
+      const baseName = existingItem?.displayName || 'Recovered Note';
+      const parentId =
+        existingItem?.parentId && itemsRef.current[existingItem.parentId]
+          ? existingItem.parentId
+          : rootFolderIdRef.current;
+      const opId = startBackgroundOp(`Saving "${baseName} (Recovered)"...`);
+      try {
+        const created = await createDriveNote(
+          token,
+          `${baseName} (Recovered)`,
+          parentId,
+          draftToRecover.serializedJson,
+          draftToRecover.elementsCount
+        );
+        loadedModifiedTimeRef.current[created.id] = created.modifiedTime;
+        noteContentsRef.current = {
+          ...noteContentsRef.current,
+          [created.id]: draftToRecover.serializedJson,
+        };
+        setNoteContents((prev) => ({ ...prev, [created.id]: draftToRecover.serializedJson }));
+        insertItemOptimistically(created, rootFolderIdRef.current);
+        purgeLocalNoteDraft(noteId);
+        setActiveNoteId(created.id);
+        finishBackgroundOp(opId, `Saved "${created.displayName}"`);
+      } catch (err) {
+        reportBackgroundError(opId, `Failed to recover "${baseName}"`, err);
+      }
+    },
+    [
+      finishBackgroundOp,
+      insertItemOptimistically,
+      purgeLocalNoteDraft,
+      reportBackgroundError,
+      requireToken,
+      startBackgroundOp,
+    ]
+  );
 
   useEffect(() => {
     if (!hasEnteredWorkspace || needsAuth || !rootFolderId) return;
@@ -1950,8 +2195,16 @@ export default function App() {
       const token = getAccessToken();
       if (!token) return;
       for (const [noteId, pending] of Object.entries(latestDraftsRef.current)) {
-        if (conflictNoteIdsRef.current.has(noteId)) continue;
-        if (inFlightSaveRef.current.has(noteId)) continue;
+        if (
+          !shouldAutoRetryDraft({
+            hasConflict: conflictNoteIdsRef.current.has(noteId),
+            isRemoteDeleted: remoteDeletedNoteIdsRef.current.has(noteId),
+            isDeleting: deletingNoteIdsRef.current.has(noteId),
+            isInFlight: inFlightSaveRef.current.has(noteId),
+          })
+        ) {
+          continue;
+        }
         clearNoteAutosaveTimer(noteId);
         void performSaveNote(noteId, pending);
       }
@@ -2313,6 +2566,44 @@ export default function App() {
           </button>
         </div>
       )}
+
+      {(() => {
+        const missingIds = remoteDeletedNoteIds.filter((id) => Boolean(drafts[id]));
+        if (missingIds.length === 0) return null;
+        const firstId = missingIds[0];
+        const firstName = items[firstId]?.displayName;
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+            <span>
+              {missingIds.length === 1
+                ? firstName
+                  ? `Local changes for "${firstName}" couldn't sync because the file was deleted in Google Drive.`
+                  : "A local draft couldn't sync because its file was deleted in Google Drive."
+                : `${missingIds.length} local drafts couldn't sync because their files were deleted in Google Drive.`}
+            </span>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleRecoverMissingDraft(firstId)}
+                className="rounded border border-amber-300 bg-white px-2.5 py-1 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-900/40 dark:text-amber-100 dark:hover:bg-amber-900/70"
+              >
+                Save as new note
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  for (const id of missingIds) {
+                    purgeLocalNoteDraft(id);
+                  }
+                }}
+                className="font-medium underline hover:opacity-80"
+              >
+                {missingIds.length === 1 ? 'Discard' : 'Discard all'}
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen && (

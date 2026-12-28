@@ -245,6 +245,54 @@ export function shouldEmitUnmountSnapshot(params: {
 }
 
 /**
+ * Checks structurally whether an error represents an HTTP 404 (not found / already deleted).
+ */
+export function isNotFoundError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'status' in err &&
+    (err as { status?: unknown }).status === 404
+  );
+}
+
+/**
+ * Prevents background retry loops from repeatedly hitting Drive for conflicted,
+ * confirmed-deleted, actively-deleting, or already-saving drafts.
+ */
+export function shouldAutoRetryDraft(params: {
+  hasConflict: boolean;
+  isRemoteDeleted: boolean;
+  isDeleting: boolean;
+  isInFlight: boolean;
+}): boolean {
+  return (
+    !params.hasConflict &&
+    !params.isRemoteDeleted &&
+    !params.isDeleting &&
+    !params.isInFlight
+  );
+}
+
+/**
+ * Rejects late unmount or microtask draft emissions for a note that is being deleted.
+ */
+export function shouldAcceptDraftChange(params: { isDeleting: boolean }): boolean {
+  return !params.isDeleting;
+}
+
+/**
+ * Automatically clears empty orphaned drafts confirmed missing in Drive so stale
+ * zero-element drafts can never loop 404 errors forever.
+ */
+export function shouldAutoPurgeOrphanedDraft(params: {
+  existsInListing: boolean;
+  elementsCount: number;
+}): boolean {
+  return !params.existsInListing && params.elementsCount === 0;
+}
+
+/**
  * Merges persisted IndexedDB drafts with in-memory drafts without ever discarding
  * a draft solely because a workspace listing was partial or deleted remotely.
  */
@@ -344,6 +392,8 @@ export class NoteSyncCoordinator {
   noteContents: Record<string, string> = {};
   loadedModifiedTimes: Record<string, string> = {};
   conflictNoteIds = new Set<string>();
+  remoteDeletedNoteIds = new Set<string>();
+  deletingNoteIds = new Set<string>();
   inFlightSaves = new Map<string, Promise<SaveOutcome>>();
   saveErrors: Record<string, string | null> = {};
   needsAuth = false;
@@ -364,7 +414,27 @@ export class NoteSyncCoordinator {
     this.onConflict = options.onConflict;
   }
 
+  markDeleting(noteId: string): void {
+    this.deletingNoteIds.add(noteId);
+    this.conflictNoteIds.delete(noteId);
+    this.remoteDeletedNoteIds.delete(noteId);
+    delete this.drafts[noteId];
+    delete this.saveErrors[noteId];
+    void this.backup.remove(noteId);
+  }
+
+  discardDraft(noteId: string): void {
+    this.conflictNoteIds.delete(noteId);
+    this.remoteDeletedNoteIds.delete(noteId);
+    delete this.drafts[noteId];
+    delete this.saveErrors[noteId];
+    void this.backup.remove(noteId);
+  }
+
   recordLocalEdit(draft: PendingNoteDraft): PendingNoteDraft {
+    if (!shouldAcceptDraftChange({ isDeleting: this.deletingNoteIds.has(draft.noteId) })) {
+      return draft;
+    }
     const existing = this.drafts[draft.noteId];
     const nextRev = ++this.revisionCounter;
     const stamped = stampDraftRevision(draft, {
@@ -400,10 +470,14 @@ export class NoteSyncCoordinator {
     options?: { skipConflictCheck?: boolean; followUp?: boolean }
   ): Promise<SaveOutcome> {
     const existingFlight = this.inFlightSaves.get(noteId);
-    if (existingFlight) {
-      return 'skipped';
-    }
-    if (!options?.skipConflictCheck && this.conflictNoteIds.has(noteId)) {
+    if (
+      !shouldAutoRetryDraft({
+        hasConflict: !options?.skipConflictCheck && this.conflictNoteIds.has(noteId),
+        isRemoteDeleted: this.remoteDeletedNoteIds.has(noteId),
+        isDeleting: this.deletingNoteIds.has(noteId),
+        isInFlight: Boolean(existingFlight),
+      })
+    ) {
       return 'skipped';
     }
 
@@ -433,6 +507,7 @@ export class NoteSyncCoordinator {
               remoteExists: meta.exists,
             });
             if (decision === 'remoteDeleted') {
+              this.remoteDeletedNoteIds.add(noteId);
               this.saveErrors[noteId] =
                 'This note was deleted remotely. Local edits remain safely backed up.';
               return 'error';
@@ -484,6 +559,11 @@ export class NoteSyncCoordinator {
         const msg = err instanceof Error ? err.message : 'Save failed';
         if (err instanceof Error && err.name === 'DriveAuthError') {
           this.needsAuth = true;
+        } else if (isNotFoundError(err)) {
+          this.remoteDeletedNoteIds.add(noteId);
+          this.saveErrors[noteId] =
+            'This note was deleted remotely. Local edits remain safely backed up.';
+          return 'error';
         }
         this.saveErrors[noteId] = msg;
         return 'error';
@@ -525,7 +605,16 @@ export class NoteSyncCoordinator {
     if (this.autosaveEnabled) {
       const pendingEntries = Object.entries(this.drafts);
       for (const [noteId, pending] of pendingEntries) {
-        if (this.conflictNoteIds.has(noteId)) continue;
+        if (
+          !shouldAutoRetryDraft({
+            hasConflict: this.conflictNoteIds.has(noteId),
+            isRemoteDeleted: this.remoteDeletedNoteIds.has(noteId),
+            isDeleting: this.deletingNoteIds.has(noteId),
+            isInFlight: this.inFlightSaves.has(noteId),
+          })
+        ) {
+          continue;
+        }
         await this.saveNote(noteId, pending);
       }
     }
@@ -567,7 +656,16 @@ export class NoteSyncCoordinator {
 
     if (this.transport.getToken()) {
       for (const [noteId, pending] of Object.entries(this.drafts)) {
-        if (this.conflictNoteIds.has(noteId)) continue;
+        if (
+          !shouldAutoRetryDraft({
+            hasConflict: this.conflictNoteIds.has(noteId),
+            isRemoteDeleted: this.remoteDeletedNoteIds.has(noteId),
+            isDeleting: this.deletingNoteIds.has(noteId),
+            isInFlight: this.inFlightSaves.has(noteId),
+          })
+        ) {
+          continue;
+        }
         await this.saveNote(noteId, pending);
       }
     }

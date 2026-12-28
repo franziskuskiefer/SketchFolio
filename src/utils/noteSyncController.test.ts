@@ -4,9 +4,13 @@ import {
   NoteSyncCoordinator,
   computeConflictDecision,
   computeSceneFingerprint,
+  isNotFoundError,
   mergeBackupDraftsWithMemory,
   mergeLiveTextEditorValue,
+  shouldAcceptDraftChange,
   shouldApplyRemoteScene,
+  shouldAutoPurgeOrphanedDraft,
+  shouldAutoRetryDraft,
   shouldClearDraftAfterSave,
   shouldEmitUnmountSnapshot,
   shouldFlushLiveApiSnapshot,
@@ -1203,4 +1207,159 @@ describe('Excalidraw unmount and loading lifecycle guards', () => {
     expect(JSON.parse(remoteJson).elements).toHaveLength(0);
   });
 });
+
+describe('orphaned draft 404 suppression and delete guards', () => {
+  it('identifies 404 errors structurally and rejects unsafe retries or late deletes', () => {
+    expect(isNotFoundError(new DriveApiError('File not found: abc', 404))).toBe(true);
+    expect(isNotFoundError({ status: 404 })).toBe(true);
+    expect(isNotFoundError(new DriveApiError('Rate limited', 429))).toBe(false);
+    expect(isNotFoundError(new Error('Network error'))).toBe(false);
+    expect(isNotFoundError(null)).toBe(false);
+
+    expect(
+      shouldAutoRetryDraft({
+        hasConflict: false,
+        isRemoteDeleted: false,
+        isDeleting: false,
+        isInFlight: false,
+      })
+    ).toBe(true);
+    expect(
+      shouldAutoRetryDraft({
+        hasConflict: false,
+        isRemoteDeleted: true,
+        isDeleting: false,
+        isInFlight: false,
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoRetryDraft({
+        hasConflict: false,
+        isRemoteDeleted: false,
+        isDeleting: true,
+        isInFlight: false,
+      })
+    ).toBe(false);
+
+    expect(shouldAcceptDraftChange({ isDeleting: true })).toBe(false);
+    expect(shouldAcceptDraftChange({ isDeleting: false })).toBe(true);
+
+    expect(shouldAutoPurgeOrphanedDraft({ existsInListing: false, elementsCount: 0 })).toBe(true);
+    expect(shouldAutoPurgeOrphanedDraft({ existsInListing: false, elementsCount: 2 })).toBe(false);
+    expect(shouldAutoPurgeOrphanedDraft({ existsInListing: true, elementsCount: 0 })).toBe(false);
+  });
+
+  it('stops retrying an orphaned draft after updateRemoteContent returns 404 without baseModifiedTime', async () => {
+    const backup = createMemoryBackupAdapter();
+    const updateRemoteContent = vi.fn(async () => {
+      throw new DriveApiError('File not found: orphan-1', 404);
+    });
+    const coordinator = new NoteSyncCoordinator({
+      transport: {
+        getToken: () => 'tok',
+        async getRemoteMeta() {
+          return { exists: false, modifiedTime: null };
+        },
+        async getRemoteContent() {
+          throw new DriveApiError('File not found: orphan-1', 404);
+        },
+        updateRemoteContent,
+        async listRemoteNoteIds() {
+          return new Set();
+        },
+      },
+      backup,
+    });
+
+    const draft = makeDraft({
+      noteId: 'orphan-1',
+      baseModifiedTime: undefined,
+      elementsCount: 2,
+    });
+    coordinator.drafts['orphan-1'] = draft;
+
+    const firstOutcome = await coordinator.saveNote('orphan-1', draft);
+    expect(firstOutcome).toBe('error');
+    expect(coordinator.remoteDeletedNoteIds.has('orphan-1')).toBe(true);
+    expect(updateRemoteContent).toHaveBeenCalledTimes(1);
+
+    // Subsequent retries (periodic sync, reconnect, reload flush) must not hit Drive again
+    expect(await coordinator.saveNote('orphan-1', draft)).toBe('skipped');
+    await coordinator.reconnectAndSync();
+    await coordinator.flushBeforeReload();
+    expect(updateRemoteContent).toHaveBeenCalledTimes(1);
+
+    // User discarding clears both the draft and the deleted marker
+    coordinator.discardDraft('orphan-1');
+    expect(coordinator.drafts['orphan-1']).toBeUndefined();
+    expect(coordinator.remoteDeletedNoteIds.has('orphan-1')).toBe(false);
+  });
+
+  it('stops retrying an orphaned draft after getRemoteMeta reports remoteDeleted', async () => {
+    const backup = createMemoryBackupAdapter();
+    const getRemoteMeta = vi.fn(async () => ({ exists: false, modifiedTime: null }));
+    const updateRemoteContent = vi.fn(async () => ({ modifiedTime: 't2' }));
+    const coordinator = new NoteSyncCoordinator({
+      transport: {
+        getToken: () => 'tok',
+        getRemoteMeta,
+        async getRemoteContent() {
+          throw new DriveApiError('File not found', 404);
+        },
+        updateRemoteContent,
+        async listRemoteNoteIds() {
+          return new Set();
+        },
+      },
+      backup,
+    });
+
+    const draft = makeDraft({ noteId: 'deleted-1', baseModifiedTime: 't1', elementsCount: 1 });
+    coordinator.drafts['deleted-1'] = draft;
+
+    expect(await coordinator.saveNote('deleted-1', draft)).toBe('error');
+    expect(coordinator.remoteDeletedNoteIds.has('deleted-1')).toBe(true);
+    expect(getRemoteMeta).toHaveBeenCalledTimes(1);
+    expect(updateRemoteContent).not.toHaveBeenCalled();
+
+    await coordinator.reconnectAndSync();
+    await coordinator.flushBeforeReload();
+    expect(getRemoteMeta).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores late unmount drafts emitted after a note is marked deleting', async () => {
+    const backup = createMemoryBackupAdapter();
+    const updateRemoteContent = vi.fn(async () => ({ modifiedTime: 't2' }));
+    const coordinator = new NoteSyncCoordinator({
+      transport: {
+        getToken: () => 'tok',
+        async getRemoteMeta() {
+          return { exists: false, modifiedTime: null };
+        },
+        async getRemoteContent() {
+          throw new DriveApiError('File not found', 404);
+        },
+        updateRemoteContent,
+        async listRemoteNoteIds() {
+          return new Set();
+        },
+      },
+      backup,
+    });
+
+    coordinator.recordLocalEdit(makeDraft({ noteId: 'del-open', elementsCount: 1 }));
+    coordinator.markDeleting('del-open');
+
+    // Simulates ExcalidrawWorkspace unmount cleanup firing after setActiveNoteId(null)
+    coordinator.recordLocalEdit(
+      makeDraft({ noteId: 'del-open', serializedJson: '{"elements":[{"id":"late"}]}', elementsCount: 1 })
+    );
+
+    expect(coordinator.drafts['del-open']).toBeUndefined();
+    await coordinator.reconnectAndSync();
+    await coordinator.flushBeforeReload();
+    expect(updateRemoteContent).not.toHaveBeenCalled();
+  });
+});
+
 
