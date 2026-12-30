@@ -190,11 +190,14 @@ async function fetchDriveUserProfile(accessToken: string): Promise<GoogleUser> {
   }
 }
 
-export const googleSignIn = async (): Promise<{
+export const googleSignIn = async (options?: {
+  selectAccount?: boolean;
+}): Promise<{
   user: GoogleUser;
   accessToken: string;
 }> => {
-  const savedHint = getSavedUserHint();
+  const selectAccount = options?.selectAccount === true;
+  const savedHint = selectAccount ? null : getSavedUserHint();
   const readyOauth2 = window.google?.accounts?.oauth2 ?? (await loadGoogleIdentityServices());
 
   const accessToken = await new Promise<string>((resolve, reject) => {
@@ -255,7 +258,7 @@ export const googleSignIn = async (): Promise<{
     });
 
     client.requestAccessToken({
-      prompt: '',
+      prompt: selectAccount ? 'select_account' : '',
       ...(savedHint?.email ? { hint: savedHint.email } : {}),
     });
   });

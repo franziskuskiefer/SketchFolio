@@ -1,5 +1,5 @@
 import React from 'react';
-import { BookOpen, HardDrive, PenTool } from 'lucide-react';
+import { BookOpen, HardDrive, LogOut, PenTool, Users } from 'lucide-react';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { PWAInstallButton } from './PWAInstallButton';
 import { PWAUpdateButton } from './PWAUpdateButton';
@@ -10,6 +10,8 @@ interface AuthGateProps {
   isSigningIn: boolean;
   errorMessage: string | null;
   onSignIn: () => void;
+  onSelectAccount: () => void;
+  onSignOut: () => void;
 }
 
 export const AuthGate: React.FC<AuthGateProps> = ({
@@ -17,6 +19,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   isSigningIn,
   errorMessage,
   onSignIn,
+  onSelectAccount,
+  onSignOut,
 }) => {
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -55,7 +59,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               </div>
             )}
 
-            <div className="mt-7 flex flex-wrap items-center gap-4">
+            <div className="mt-7 flex flex-wrap items-center gap-3">
               <GoogleSignInButton
                 onClick={onSignIn}
                 disabled={isSigningIn}
@@ -67,6 +71,28 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                       : 'Sign in with Google'
                 }
               />
+              {existingEmail && (
+                <>
+                  <button
+                    type="button"
+                    onClick={onSelectAccount}
+                    disabled={isSigningIn}
+                    className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 dark:hover:text-white"
+                  >
+                    <Users className="h-4 w-4 shrink-0" />
+                    <span>Use another account</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onSignOut}
+                    disabled={isSigningIn}
+                    className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200 px-3.5 text-sm font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  >
+                    <LogOut className="h-4 w-4 shrink-0" />
+                    <span>Sign out</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
 

@@ -869,17 +869,48 @@ export default function App() {
     [clearNoteAutosaveTimer, handleConfirmedRemoteDeleted, handleDriveFailure]
   );
 
-  const handleLogin = async () => {
+  const handleLogin = async (options?: { selectAccount?: boolean }) => {
     const wasInWorkspace = hasEnteredWorkspaceRef.current;
+    const previousEmail = userEmailRef.current;
     setIsSigningIn(true);
     setAuthError(null);
     try {
-      const result = await googleSignIn();
+      const result = await googleSignIn(options);
+      const switchedAccount =
+        Boolean(previousEmail) &&
+        Boolean(result.user.email) &&
+        previousEmail !== result.user.email;
       userEmailRef.current = result.user.email ?? null;
       setUser(result.user);
       setNeedsAuth(false);
       setHasEnteredWorkspace(true);
       hasEnteredWorkspaceRef.current = true;
+
+      if (switchedAccount) {
+        for (const timer of autosaveTimersRef.current.values()) {
+          clearTimeout(timer);
+        }
+        autosaveTimersRef.current.clear();
+        conflictNoteIdsRef.current.clear();
+        remoteDeletedNoteIdsRef.current.clear();
+        deletingNoteIdsRef.current.clear();
+        setRemoteDeletedNoteIds([]);
+        latestDraftsRef.current = {};
+        loadedModifiedTimeRef.current = {};
+        rootFolderIdRef.current = '';
+        setRootFolderId('');
+        setItems({});
+        setNoteContents({});
+        setDrafts({});
+        setSaveStatusByNote({});
+        setSaveErrorByNote({});
+        setActiveNoteId(null);
+        setSelectedContainerId('');
+        setWorkspaceError(null);
+        await loadWorkspace(result.accessToken, false);
+        setHasRestoredLocation(true);
+        return;
+      }
 
       if (wasInWorkspace) {
         for (const [noteId, pending] of Object.entries(latestDraftsRef.current)) {
@@ -2359,6 +2390,8 @@ export default function App() {
         isSigningIn={isSigningIn}
         errorMessage={authError}
         onSignIn={() => void handleLogin()}
+        onSelectAccount={() => void handleLogin({ selectAccount: true })}
+        onSignOut={() => void handleLogout()}
       />
     );
   }
